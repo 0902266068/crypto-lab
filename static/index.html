@@ -1,0 +1,965 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>全市場量化分析與模擬複盤系統 (Crypto / 美股)</title>
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="https://s3.tradingview.com/tv.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel2: #162032;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --yellow: #eab308;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: "Segoe UI", "Microsoft JhengHei", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
+    header {
+      background: var(--panel); border-bottom: 1px solid var(--border);
+      padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+    }
+    .brand { font-weight: 700; font-size: 16px; color: var(--accent); display: flex; align-items: center; gap: 8px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .tabs { display: flex; background: var(--bg); border-radius: 8px; padding: 3px; border: 1px solid var(--border); }
+    .tab-btn {
+      background: transparent; color: var(--muted); border: none; padding: 6px 12px; border-radius: 6px;
+      cursor: pointer; font-weight: 600; transition: 0.15s;
+    }
+    .tab-btn.active { background: var(--accent); color: #0f172a; }
+    input, select, button {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 10px; font-size: 13px;
+    }
+    button.primary { background: var(--accent); color: #0f172a; border: none; font-weight: 600; cursor: pointer; }
+    button.primary:hover { opacity: 0.9; }
+    button.green { background: var(--green); color: #052e16; border: none; font-weight: 600; cursor: pointer; }
+    button.red { background: var(--red); color: #fff; border: none; font-weight: 600; cursor: pointer; }
+    button.ghost { background: transparent; color: var(--muted); cursor: pointer; }
+    button.ghost.active { border-color: var(--accent); color: var(--accent); }
+
+    .container { display: grid; grid-template-columns: 1fr 360px; gap: 14px; padding: 14px 20px; max-width: 1680px; margin: 0 auto; }
+    @media (max-width: 1100px) { .container { grid-template-columns: 1fr; } }
+
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .card-title { font-weight: 700; font-size: 14px; color: var(--text); }
+
+    #chart-wrap { height: 460px; position: relative; }
+    #lw-chart, #tv-widget { width: 100%; height: 100%; }
+    #tv-widget { display: none; }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 10px; }
+    .kpi { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+    .kpi-label { font-size: 11px; color: var(--muted); }
+    .kpi-val { font-size: 16px; font-weight: 700; margin-top: 2px; }
+    .up { color: var(--green); }
+    .down { color: var(--red); }
+
+    .signal-list { list-style: none; display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .signal-list li { background: var(--panel2); padding: 7px 10px; border-radius: 6px; font-size: 12.5px; border-left: 3px solid var(--accent); }
+
+    .bottom-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding: 0 20px 24px; max-width: 1680px; margin: 0 auto; }
+    @media (max-width: 1100px) { .bottom-grid { grid-template-columns: 1fr; } }
+
+    .form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin-bottom: 10px; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11px; color: var(--muted); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .table-scroll { max-height: 240px; overflow-y: auto; }
+    .badge { padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: 700; }
+    .badge-buy { background: rgba(34,197,94,0.2); color: var(--green); }
+    .badge-sell { background: rgba(239,68,68,0.2); color: var(--red); }
+    #equity-chart { height: 150px; margin-top: 8px; }
+    .status-bar { font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">📈 全市場量化分析與模擬複盤系統</div>
+    <div class="controls">
+      <div class="tabs" id="market-tabs">
+        <button class="tab-btn active" data-market="crypto">加密貨幣 (全幣種)</button>
+        <button class="tab-btn" data-market="us">美股 (全市場)</button>
+      </div>
+      <input id="symbol-input" list="symbol-list" value="BTCUSDT" placeholder="輸入代碼 (如 BTCUSDT, NVDA, TSLA)" style="width: 210px;" />
+      <datalist id="symbol-list"></datalist>
+      <select id="interval-select">
+        <option value="5m">5 分</option>
+        <option value="15m">15 分</option>
+        <option value="30m">30 分</option>
+        <option value="45m">45 分</option>
+        <option value="1h" selected>1 小時</option>
+        <option value="4h">4 小時</option>
+        <option value="1d">日線</option>
+        <option value="1wk">週線</option>
+      </select>
+      <button class="primary" id="load-btn">載入行情</button>
+      <span id="ws-badge" class="badge" style="background:#334155; padding:6px 10px;">連線中...</span>
+    </div>
+  </header>
+  <div id="quick-bar" style="background:#162032; border-bottom:1px solid #334155; padding:6px 20px; display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+    <span style="font-size:12px; color:#94a3b8;">熱門快捷：</span>
+    <div id="quick-symbols" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+  </div>
+  <div id="live-news-bar" style="background:#0b1324; border-bottom:1px solid #334155; padding:6px 20px; font-size:12px; color:#cbd5e1; display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+    <span style="color:var(--accent); font-weight:700;">📰 本地AI即時新聞判讀：</span>
+    <span id="live-news-text">正在抓取鉅亨網 / 金十數據 / 幣圈 / 非小號快訊...</span>
+  </div>
+
+  <div class="container">
+    <div class="card">
+      <div class="card-header" style="flex-wrap:wrap; gap:8px;">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+          <span class="card-title" id="chart-title">BTCUSDT (1h)</span>
+          <div id="chart-tf-bar" style="display:flex; gap:4px; flex-wrap:wrap;">
+            <button class="ghost tf-btn" data-tf="5m" style="padding:3px 8px; font-size:12px;">5分</button>
+            <button class="ghost tf-btn" data-tf="15m" style="padding:3px 8px; font-size:12px;">15分</button>
+            <button class="ghost tf-btn" data-tf="30m" style="padding:3px 8px; font-size:12px;">30分</button>
+            <button class="ghost tf-btn" data-tf="45m" style="padding:3px 8px; font-size:12px;">45分</button>
+            <button class="ghost tf-btn active" data-tf="1h" style="padding:3px 8px; font-size:12px;">1小時</button>
+            <button class="ghost tf-btn" data-tf="4h" style="padding:3px 8px; font-size:12px;">4小時</button>
+            <button class="ghost tf-btn" data-tf="1d" style="padding:3px 8px; font-size:12px;">日線</button>
+            <button class="ghost tf-btn" data-tf="1wk" style="padding:3px 8px; font-size:12px;">週線</button>
+          </div>
+          <span class="status-bar" id="status-text">準備就緒</span>
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button class="ghost active" id="fib-btn">斐波那契: 開</button>
+          <button class="ghost active" id="mode-lw">量化 K 線 + 回測標記</button>
+          <button class="ghost" id="mode-tv">TradingView 原生工具</button>
+        </div>
+      </div>
+      <div id="chart-wrap">
+        <div id="lw-chart"></div>
+        <div id="tv-widget"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">🔍 即時技術分析</span>
+        <span class="badge" id="bias-badge" style="background:#334155;">--</span>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi"><div class="kpi-label">最新價格</div><div class="kpi-val" id="kpi-price">--</div></div>
+        <div class="kpi"><div class="kpi-label">單根漲跌</div><div class="kpi-val" id="kpi-chg">--</div></div>
+        <div class="kpi"><div class="kpi-label">RSI (14)</div><div class="kpi-val" id="kpi-rsi">--</div></div>
+        <div class="kpi"><div class="kpi-label">MACD</div><div class="kpi-val" id="kpi-macd">--</div></div>
+        <div class="kpi"><div class="kpi-label">近期支撐</div><div class="kpi-val" id="kpi-sup">--</div></div>
+        <div class="kpi"><div class="kpi-label">近期壓力</div><div class="kpi-val" id="kpi-res">--</div></div>
+      </div>
+      <div class="card-title" style="font-size:13px;">訊號摘要</div>
+      <ul class="signal-list" id="signal-list"><li>點擊「載入行情」開始分析</li></ul>
+    </div>
+  </div>
+
+  <div style="max-width:1680px; margin:0 auto; padding:0 20px 14px;">
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">🌐 全市場即時總覽（50大加密貨幣 / 25大美股）與雙AI秒級監控</span>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <span id="scan-status" class="status-bar">載入全市場行情中...</span>
+          <button class="ghost active" id="scan-auto-btn" data-enabled="1">⚡ 即時自動操盤: 開</button>
+          <label style="font-size:12px; color:var(--muted); display:flex; align-items:center; gap:4px;" title="規則引擎提出買入時，由 FreeLLMAPI 審核（0% 顯卡負載，防藍屏）；賣出與停損不延遲">
+            <input type="checkbox" id="gate-chk"> AI 審核買單 (FreeLLM)
+          </label>
+          <select id="gate-model" style="max-width:160px;" title="Ollama 模型"><option value="">(自動選第一個模型)</option></select>
+          <button class="ghost" id="scan-refresh-btn">更新全市場</button>
+          <button class="primary" id="scan-ai-btn">🤖 AI 全市場掃描並模擬操盤</button>
+        </div>
+      </div>
+      <div class="table-scroll" style="max-height:260px;">
+        <table>
+          <thead>
+            <tr><th>市場</th><th>代碼 / 名稱</th><th>最新價格</th><th>漲跌%</th><th>RSI(14)</th><th>多空趨勢</th><th>AI 狀態</th><th>操作</th></tr>
+          </thead>
+          <tbody id="scan-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="bottom-grid">
+    <!-- Backtest Panel -->
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">🧪 策略歷史回測（實測）</span>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label>策略</label>
+          <select id="bt-strategy">
+            <option value="ma_cross">雙均線交叉 (MA7/MA25)</option>
+            <option value="rsi_reversion">RSI 超買超賣 (30/70)</option>
+            <option value="grid">網格區間模擬 (8格)</option>
+            <option value="fib_retracement">斐波那契回撤 (0.618買 / 0.236賣)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>模擬本金</label>
+          <input id="bt-capital" type="number" value="2000" style="width:95px;" />
+        </div>
+        <div class="field">
+          <label>手續費率</label>
+          <input id="bt-fee" type="number" step="0.0005" value="0.001" style="width:80px;" />
+        </div>
+        <button class="primary" id="bt-run-btn">執行回測</button>
+      </div>
+      <div class="kpi-grid" style="grid-template-columns: repeat(3, 1fr);">
+        <div class="kpi"><div class="kpi-label">期末資金</div><div class="kpi-val" id="bt-final">--</div></div>
+        <div class="kpi"><div class="kpi-label">策略報酬率</div><div class="kpi-val" id="bt-ret">--</div></div>
+        <div class="kpi"><div class="kpi-label">買入持有報酬</div><div class="kpi-val" id="bt-bh">--</div></div>
+        <div class="kpi"><div class="kpi-label">勝率</div><div class="kpi-val" id="bt-win">--</div></div>
+        <div class="kpi"><div class="kpi-label">最大回撤</div><div class="kpi-val" id="bt-dd">--</div></div>
+        <div class="kpi"><div class="kpi-label">交易次數 / 手續費</div><div class="kpi-val" id="bt-trades" style="font-size:13px;">--</div></div>
+      </div>
+      <div id="equity-chart"></div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>時間</th><th>方向</th><th>價格</th><th>數量</th><th>損益</th><th>原因</th></tr></thead>
+          <tbody id="bt-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Paper Trading & Review Panel -->
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">📝 模擬盤下單與複盤日誌</span>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+          <span style="font-size:12px; color:var(--muted);">總資產: <b id="paper-equity" style="color:var(--accent);">2000</b></span>
+          <span style="font-size:12px; color:var(--muted);">總盈虧: <b id="paper-total-pnl">0.00 (0.00%)</b></span>
+          <span style="font-size:12px; color:var(--muted);">勝率: <b id="paper-winrate" style="color:var(--yellow);">--</b></span>
+          <span style="font-size:12px; color:var(--muted);">現金: <b id="paper-cash" style="color:var(--text);">2000</b></span>
+          <button class="ghost" id="paper-reset-btn" style="padding:3px 8px; font-size:11px;">重置帳戶</button>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label>下單金額</label>
+          <input id="paper-amount" type="number" value="500" style="width:90px;" />
+        </div>
+        <div class="field" style="flex:1;">
+          <label>進出場理由 / 複盤筆記</label>
+          <input id="paper-note" type="text" placeholder="例如：突破均線、RSI超賣試單" style="width:100%;" />
+        </div>
+        <button class="green" id="paper-buy-btn">模擬買入</button>
+        <button class="red" id="paper-sell-btn">模擬賣出</button>
+      </div>
+      <div style="background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:10px;">
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between;">
+          <div style="font-weight:700; font-size:13px; color:var(--accent);">🤖 FreeLLMAPI + 新聞宏觀 AI 自動模擬操盤（AI 動態評估停損止盈）</div>
+          <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+            <label style="font-size:11px; color:var(--muted);">引擎</label>
+            <select id="ai-provider" style="padding:3px 6px;">
+              <option value="freellmapi" selected>FreeLLMAPI (零顯卡負載)</option>
+              <option value="dual_vote">雙AI投票 (Ollama+FreeLLM)</option>
+              <option value="ollama">本地 Ollama</option>
+            </select>
+            <label style="font-size:11px; color:var(--muted);">模型</label>
+            <input id="ai-model" type="text" value="auto:fast" style="width:95px; padding:3px 6px;" title="FreeLLMAPI 模型名稱" />
+            <input id="ai-sl" type="hidden" value="3" />
+            <input id="ai-tp" type="hidden" value="5" />
+            <button class="primary" id="ai-toggle-btn" style="padding:5px 10px;">啟動 AI 操盤</button>
+          </div>
+        </div>
+        <div id="ai-log" style="font-size:12px; color:var(--muted); margin-top:6px;">狀態：待機中（開啟後每 10 秒即時讀取 5 秒同步新聞與 4H/日線斐波，由雙 AI 投票決策）</div>
+        <div id="ai-news" style="font-size:11.5px; color:#cbd5e1; margin-top:4px;"></div>
+        <div style="border-top:1px solid var(--border); margin-top:8px; padding-top:8px;">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="font-size:12px; font-weight:700; color:#a855f7;">🧠 本地 AI 自我進化記憶庫（每筆平倉自動複盤）</span>
+            <button class="ghost" id="ai-reflect-btn" style="padding:2px 8px; font-size:11px;">立即複盤學習</button>
+          </div>
+          <div id="ai-memory-box" style="font-size:11.5px; color:var(--muted); margin-top:4px; line-height:1.5;">讀取記憶庫中...</div>
+        </div>
+      </div>
+      <div style="font-size:12px; color:var(--muted); margin-bottom:6px;">目前持倉：<span id="paper-positions">無</span></div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>時間</th><th>標的</th><th>方向</th><th>價格</th><th>損益</th><th>複盤筆記</th></tr></thead>
+          <tbody id="paper-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentMarket = "crypto";
+    let currentSymbol = "BTCUSDT";
+    let currentTvSymbol = "BINANCE:BTCUSDT";
+    let currentPrice = 0;
+    let liveWs = null;
+    let portfolioWs = null;
+    let portfolioWsKey = "";
+    const latestPrices = {};
+    let lastPaperState = null;
+
+    function connectPortfolioStream(positions) {
+      const cryptoSyms = Object.entries(positions || {})
+        .filter(([sym, p]) => p.market === "crypto" || sym.endsWith("USDT"))
+        .map(([sym]) => sym.toLowerCase())
+        .sort();
+      const key = cryptoSyms.join(",");
+      if (key === portfolioWsKey) return;
+      portfolioWsKey = key;
+      if (portfolioWs) {
+        portfolioWs.close();
+        portfolioWs = null;
+      }
+      if (!cryptoSyms.length) return;
+      const streams = cryptoSyms.map(s => `${s}@miniTicker`).join("/");
+      portfolioWs = new WebSocket(`wss://stream.binance.com:9443/stream?streams=${streams}`);
+      portfolioWs.onmessage = (evt) => {
+        const msg = JSON.parse(evt.data);
+        const d = msg.data;
+        if (!d || !d.s || !d.c) return;
+        latestPrices[d.s] = parseFloat(d.c);
+        updatePositionsLive();
+      };
+    }
+
+    function connectCryptoStream(symbol, interval) {
+      if (liveWs) {
+        liveWs.close();
+        liveWs = null;
+      }
+      const badge = document.getElementById("ws-badge");
+      if (currentMarket !== "crypto") {
+        badge.textContent = "美/台股模式";
+        badge.style.background = "#334155";
+        badge.style.color = "#cbd5e1";
+        return;
+      }
+      const ivMap = { "5m": "5m", "15m": "15m", "30m": "30m", "45m": "15m", "1h": "1h", "4h": "4h", "1d": "1d", "1wk": "1w" };
+      const bIv = ivMap[interval] || "1h";
+      const url = `wss://stream.binance.com:9443/ws/${symbol.toLowerCase()}@kline_${bIv}`;
+      badge.textContent = "連線即時串流...";
+      badge.style.background = "#334155";
+      badge.style.color = "#eab308";
+
+      liveWs = new WebSocket(url);
+      liveWs.onopen = () => {
+        badge.textContent = "🟢 即時串流中";
+        badge.style.background = "rgba(34,197,94,0.2)";
+        badge.style.color = "#22c55e";
+      };
+      liveWs.onmessage = (evt) => {
+        const msg = JSON.parse(evt.data);
+        if (!msg.k) return;
+        const k = msg.k;
+        const bar = {
+          time: Math.floor(k.t / 1000),
+          open: parseFloat(k.o),
+          high: parseFloat(k.h),
+          low: parseFloat(k.l),
+          close: parseFloat(k.c),
+        };
+        candleSeries.update(bar);
+        currentPrice = bar.close;
+        latestPrices[currentSymbol] = bar.close;
+        document.getElementById("kpi-price").textContent = bar.close;
+        updatePositionsLive();
+        const chg = bar.open ? ((bar.close - bar.open) / bar.open * 100) : 0;
+        const chgEl = document.getElementById("kpi-chg");
+        chgEl.textContent = `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`;
+        chgEl.className = `kpi-val ${chg >= 0 ? "up" : "down"}`;
+      };
+      liveWs.onerror = () => {
+        badge.textContent = "🔴 串流中斷";
+        badge.style.background = "rgba(239,68,68,0.2)";
+        badge.style.color = "#ef4444";
+      };
+    }
+
+    // Lightweight Charts setup
+    const lwContainer = document.getElementById("lw-chart");
+    const chart = LightweightCharts.createChart(lwContainer, {
+      layout: { background: { color: "#0f172a" }, textColor: "#cbd5e1" },
+      grid: { vertLines: { color: "#1e293b" }, horzLines: { color: "#1e293b" } },
+      timeScale: { timeVisible: true, secondsVisible: false },
+      rightPriceScale: { borderColor: "#334155" },
+    });
+    const candleSeries = chart.addCandlestickSeries({
+      upColor: "#22c55e", downColor: "#ef4444", borderVisible: false,
+      wickUpColor: "#22c55e", wickDownColor: "#ef4444"
+    });
+    const ma7Series = chart.addLineSeries({ color: "#eab308", lineWidth: 1.5, title: "MA7" });
+    const ma25Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 1.5, title: "MA25" });
+    let fibLines = [];
+    let showFib = true;
+    let lastFibData = null;
+
+    function drawFibLines(fib) {
+      fibLines.forEach(l => candleSeries.removePriceLine(l));
+      fibLines = [];
+      lastFibData = fib;
+      if (!showFib || !fib) return;
+      const colors = {
+        "0": "#ef4444", "0.236": "#f97316", "0.382": "#eab308",
+        "0.5": "#38bdf8", "0.618": "#a855f7", "0.786": "#64748b", "1": "#22c55e"
+      };
+      Object.entries(fib).forEach(([label, price]) => {
+        const line = candleSeries.createPriceLine({
+          price: Number(price),
+          color: colors[label] || "#94a3b8",
+          lineWidth: (label === "0.382" || label === "0.618") ? 2 : 1,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `Fib ${label}`,
+        });
+        fibLines.push(line);
+      });
+    }
+
+    // Equity curve chart
+    const eqContainer = document.getElementById("equity-chart");
+    const eqChart = LightweightCharts.createChart(eqContainer, {
+      layout: { background: { color: "#162032" }, textColor: "#94a3b8" },
+      grid: { vertLines: { color: "#1e293b" }, horzLines: { color: "#1e293b" } },
+      timeScale: { timeVisible: true },
+    });
+    const eqSeries = eqChart.addAreaSeries({
+      lineColor: "#38bdf8", topColor: "rgba(56,189,248,0.35)", bottomColor: "rgba(56,189,248,0.02)"
+    });
+
+    function fmtTime(ts) {
+      const d = new Date(ts * 1000);
+      return d.toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+    }
+
+    async function loadSymbolList(market) {
+      const res = await fetch(`/api/symbols?market=${market}`);
+      const data = await res.json();
+      const dl = document.getElementById("symbol-list");
+      dl.innerHTML = data.symbols.map(s => `<option value="${s.symbol}">${s.name}</option>`).join("");
+      document.getElementById("symbol-input").placeholder = `共 ${data.symbols.length} 檔，可搜尋或直接輸入代碼`;
+    }
+
+    function renderTradingViewWidget(tvSym) {
+      const wrap = document.getElementById("tv-widget");
+      wrap.innerHTML = "";
+      if (typeof TradingView === "undefined") return;
+      new TradingView.widget({
+        autosize: true,
+        symbol: tvSym,
+        interval: "60",
+        timezone: "Asia/Taipei",
+        theme: "dark",
+        style: "1",
+        locale: "zh_TW",
+        toolbar_bg: "#1e293b",
+        enable_publishing: false,
+        allow_symbol_change: true,
+        container_id: "tv-widget"
+      });
+    }
+
+    async function loadOHLCV() {
+      const symbol = document.getElementById("symbol-input").value.trim();
+      const interval = document.getElementById("interval-select").value;
+      if (!symbol) return;
+      document.getElementById("status-text").textContent = "載入中...";
+      try {
+        const res = await fetch(`/api/ohlcv?market=${currentMarket}&symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=300`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "載入失敗");
+
+        currentSymbol = data.symbol;
+        currentTvSymbol = data.tv_symbol;
+        document.getElementById("symbol-input").value = currentSymbol;
+        document.getElementById("chart-title").textContent = `${currentSymbol} (${interval})`;
+        document.getElementById("status-text").textContent = `更新於 ${new Date().toLocaleTimeString("zh-TW")}`;
+
+        candleSeries.setData(data.candles);
+        candleSeries.setMarkers([]);
+        ma7Series.setData(data.overlays.ma7);
+        ma25Series.setData(data.overlays.ma25);
+        chart.timeScale().fitContent();
+
+        const s = data.summary;
+        currentPrice = s.price;
+        latestPrices[currentSymbol] = s.price;
+        updatePositionsLive();
+        document.getElementById("kpi-price").textContent = s.price;
+        const chgEl = document.getElementById("kpi-chg");
+        chgEl.textContent = `${s.change_pct >= 0 ? "+" : ""}${s.change_pct}%`;
+        chgEl.className = `kpi-val ${s.change_pct >= 0 ? "up" : "down"}`;
+        document.getElementById("kpi-rsi").textContent = s.rsi14 ?? "--";
+        document.getElementById("kpi-macd").textContent = s.macd ?? "--";
+        document.getElementById("kpi-sup").textContent = s.support;
+        document.getElementById("kpi-res").textContent = s.resistance;
+
+        const biasEl = document.getElementById("bias-badge");
+        biasEl.textContent = s.bias;
+        biasEl.style.background = s.bias === "偏多" ? "rgba(34,197,94,0.25)" : s.bias === "偏空" ? "rgba(239,68,68,0.25)" : "#334155";
+        biasEl.style.color = s.bias === "偏多" ? "#22c55e" : s.bias === "偏空" ? "#ef4444" : "#f1f5f9";
+
+        document.getElementById("signal-list").innerHTML = s.signals.map(x => `<li>${x}</li>`).join("");
+        drawFibLines(s.fibonacci);
+
+        if (document.getElementById("tv-widget").style.display === "block") {
+          renderTradingViewWidget(currentTvSymbol);
+        }
+        connectCryptoStream(currentSymbol, interval);
+      } catch (err) {
+        document.getElementById("status-text").textContent = `錯誤: ${err.message}`;
+      }
+    }
+
+    async function runBacktest() {
+      const payload = {
+        market: currentMarket,
+        symbol: document.getElementById("symbol-input").value.trim(),
+        interval: document.getElementById("interval-select").value,
+        limit: 300,
+        strategy: document.getElementById("bt-strategy").value,
+        initial_capital: parseFloat(document.getElementById("bt-capital").value) || 2000,
+        fee_rate: parseFloat(document.getElementById("bt-fee").value) || 0.001,
+      };
+      const res = await fetch("/api/backtest", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) { alert(data.detail || "回測失敗"); return; }
+
+      const m = data.metrics;
+      document.getElementById("bt-final").textContent = m.final_equity;
+      const retEl = document.getElementById("bt-ret");
+      retEl.textContent = `${m.total_return_pct >= 0 ? "+" : ""}${m.total_return_pct}%`;
+      retEl.className = `kpi-val ${m.total_return_pct >= 0 ? "up" : "down"}`;
+      document.getElementById("bt-bh").textContent = `${m.buy_and_hold_pct >= 0 ? "+" : ""}${m.buy_and_hold_pct}%`;
+      document.getElementById("bt-win").textContent = `${m.win_rate_pct}%`;
+      document.getElementById("bt-dd").textContent = `-${m.max_drawdown_pct}%`;
+      document.getElementById("bt-trades").textContent = `${m.total_trades} 筆 / 費 ${m.total_fees}`;
+
+      eqSeries.setData(data.equity_curve.map(p => ({ time: p.time, value: p.equity })));
+      eqChart.timeScale().fitContent();
+
+      // Mark trades on candlestick chart
+      const markers = data.trades.map(t => ({
+        time: t.time,
+        position: t.side === "buy" ? "belowBar" : "aboveBar",
+        color: t.side === "buy" ? "#22c55e" : "#ef4444",
+        shape: t.side === "buy" ? "arrowUp" : "arrowDown",
+        text: t.side === "buy" ? "買" : "賣",
+      }));
+      candleSeries.setMarkers(markers);
+
+      document.getElementById("bt-tbody").innerHTML = data.trades.map(t => `
+        <tr>
+          <td>${fmtTime(t.time)}</td>
+          <td><span class="badge ${t.side === 'buy' ? 'badge-buy' : 'badge-sell'}">${t.side === 'buy' ? '買入' : '賣出'}</span></td>
+          <td>${t.price}</td>
+          <td>${t.qty}</td>
+          <td class="${t.pnl > 0 ? 'up' : t.pnl < 0 ? 'down' : ''}">${t.pnl !== null ? t.pnl : '--'}</td>
+          <td>${t.reason}</td>
+        </tr>
+      `).join("");
+    }
+
+    async function loadPaper() {
+      const res = await fetch("/api/paper");
+      const st = await res.json();
+      renderPaper(st);
+    }
+
+    function updatePositionsLive() {
+      if (!lastPaperState) return;
+      const st = lastPaperState;
+      const posEntries = Object.entries(st.positions || {});
+      let totalPosVal = 0;
+      const htmlParts = posEntries.map(([sym, p]) => {
+        const liveP = latestPrices[sym] || p.avg_price;
+        const val = p.qty * liveP;
+        totalPosVal += val;
+        const upnl = (liveP - p.avg_price) * p.qty;
+        const upnlPct = p.avg_price > 0 ? ((liveP - p.avg_price) / p.avg_price * 100) : 0;
+        const cls = upnl >= 0 ? "up" : "down";
+        const sign = upnl >= 0 ? "+" : "";
+        return `<span><b>${sym}</b>: ${Number(p.qty).toFixed(5)} (均價 ${Number(p.avg_price).toFixed(4)} / 現價 ${Number(liveP).toFixed(4)} / <b class="${cls}">${sign}${upnl.toFixed(2)} (${sign}${upnlPct.toFixed(2)}%)</b>)</span>`;
+      });
+      document.getElementById("paper-positions").innerHTML = htmlParts.length ? htmlParts.join(" | ") : "無";
+      const totalEquity = Number(st.cash) + totalPosVal;
+      const initCash = Number(st.initial_cash || 2000);
+      const totalPnl = totalEquity - initCash;
+      const totalPnlPct = initCash > 0 ? (totalPnl / initCash * 100) : 0;
+      document.getElementById("paper-equity").textContent = totalEquity.toFixed(2);
+
+      const pnlEl = document.getElementById("paper-total-pnl");
+      const pnlSign = totalPnl >= 0 ? "+" : "";
+      pnlEl.textContent = `${pnlSign}${totalPnl.toFixed(2)} (${pnlSign}${totalPnlPct.toFixed(2)}%)`;
+      pnlEl.className = totalPnl >= 0 ? "up" : "down";
+
+      const closed = (st.trades || []).filter(t => t.pnl !== null && t.pnl !== undefined);
+      const wins = closed.filter(t => Number(t.pnl) > 0).length;
+      const wrEl = document.getElementById("paper-winrate");
+      wrEl.textContent = closed.length ? `${(wins / closed.length * 100).toFixed(1)}% (${wins}/${closed.length})` : "尚無平倉";
+    }
+
+    function renderPaper(st) {
+      lastPaperState = st;
+      document.getElementById("paper-cash").textContent = Number(st.cash).toFixed(2);
+      connectPortfolioStream(st.positions);
+      updatePositionsLive();
+
+      document.getElementById("paper-tbody").innerHTML = (st.trades || []).map(t => `
+        <tr>
+          <td>${fmtTime(t.time)}</td>
+          <td>${t.symbol}</td>
+          <td><span class="badge ${t.side === 'buy' ? 'badge-buy' : 'badge-sell'}">${t.side === 'buy' ? '買入' : '賣出'}</span></td>
+          <td>${t.price}</td>
+          <td class="${t.pnl > 0 ? 'up' : t.pnl < 0 ? 'down' : ''}">${t.pnl !== null ? t.pnl : '--'}</td>
+          <td><input value="${(t.note || '').replace(/"/g, '&quot;')}" onchange="saveNote('${t.id}', this.value)" style="width:100%; padding:3px 6px; font-size:12px;" /></td>
+        </tr>
+      `).join("");
+    }
+
+    async function paperTrade(side) {
+      if (!currentPrice) { alert("請先載入行情"); return; }
+      const amount = parseFloat(document.getElementById("paper-amount").value) || 500;
+      const note = document.getElementById("paper-note").value.trim();
+      const res = await fetch("/api/paper/trade", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ market: currentMarket, symbol: currentSymbol, side, price: currentPrice, amount, note })
+      });
+      const data = await res.json();
+      if (!res.ok) { alert(data.detail || "下單失敗"); return; }
+      document.getElementById("paper-note").value = "";
+      renderPaper(data);
+    }
+
+    async function saveNote(trade_id, note) {
+      await fetch("/api/paper/note", {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ trade_id, note })
+      });
+    }
+
+    // Event bindings
+    document.querySelectorAll("#market-tabs .tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#market-tabs .tab-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentMarket = btn.dataset.market;
+        const defaults = { crypto: "BTCUSDT", us: "NVDA", tw: "2330.TW" };
+        document.getElementById("symbol-input").value = defaults[currentMarket];
+        renderQuickSymbols(currentMarket);
+        loadSymbolList(currentMarket);
+        loadOHLCV();
+      });
+    });
+
+    document.getElementById("load-btn").addEventListener("click", loadOHLCV);
+    document.getElementById("interval-select").addEventListener("change", (e) => {
+      document.querySelectorAll(".tf-btn").forEach(b => b.classList.toggle("active", b.dataset.tf === e.target.value));
+      loadOHLCV();
+    });
+    document.querySelectorAll(".tf-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tf-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("interval-select").value = btn.dataset.tf;
+        loadOHLCV();
+      });
+    });
+    document.getElementById("bt-run-btn").addEventListener("click", runBacktest);
+    document.getElementById("paper-buy-btn").addEventListener("click", () => paperTrade("buy"));
+    document.getElementById("paper-sell-btn").addEventListener("click", () => paperTrade("sell"));
+    document.getElementById("paper-reset-btn").addEventListener("click", async () => {
+      const cap = prompt("輸入重置後的模擬本金：", "2000");
+      if (!cap) return;
+      const res = await fetch("/api/paper/reset", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ initial_cash: parseFloat(cap) || 2000 })
+      });
+      renderPaper(await res.json());
+    });
+
+    document.getElementById("fib-btn").addEventListener("click", (e) => {
+      showFib = !showFib;
+      e.target.textContent = showFib ? "斐波那契: 開" : "斐波那契: 關";
+      e.target.classList.toggle("active", showFib);
+      drawFibLines(lastFibData);
+    });
+
+    document.getElementById("mode-lw").addEventListener("click", () => {
+      document.getElementById("mode-lw").classList.add("active");
+      document.getElementById("mode-tv").classList.remove("active");
+      document.getElementById("lw-chart").style.display = "block";
+      document.getElementById("tv-widget").style.display = "none";
+    });
+    document.getElementById("mode-tv").addEventListener("click", () => {
+      document.getElementById("mode-tv").classList.add("active");
+      document.getElementById("mode-lw").classList.remove("active");
+      document.getElementById("lw-chart").style.display = "none";
+      document.getElementById("tv-widget").style.display = "block";
+      renderTradingViewWidget(currentTvSymbol);
+    });
+
+    const QUICK_MAP = {
+      crypto: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT", "PEPEUSDT", "TONUSDT", "NEARUSDT", "AAVEUSDT"],
+      us: ["NVDA", "AAPL", "TSLA", "MSFT", "AMZN", "META", "AMD", "AVGO", "TSM", "PLTR", "COIN", "MSTR", "SPY", "QQQ", "SOXX", "GLD"],
+    };
+
+    function renderQuickSymbols(market) {
+      const box = document.getElementById("quick-symbols");
+      box.innerHTML = (QUICK_MAP[market] || []).map(sym =>
+        `<button class="ghost" style="padding:3px 8px; font-size:12px;" onclick="pickSymbol('${sym}')">${sym.replace('USDT','').replace('.TW','')}</button>`
+      ).join("");
+    }
+
+    function pickSymbol(sym) {
+      document.getElementById("symbol-input").value = sym;
+      loadOHLCV();
+    }
+
+    let aiTimer = null;
+    let aiBusy = false;
+    async function runAIStep() {
+      if (aiBusy) return;
+      aiBusy = true;
+      const logEl = document.getElementById("ai-log");
+      try {
+        const res = await fetch("/api/ai/step", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            market: currentMarket,
+            symbol: currentSymbol,
+            interval: document.getElementById("interval-select").value,
+            order_amount: parseFloat(document.getElementById("paper-amount").value) || 500,
+            stop_loss_pct: parseFloat(document.getElementById("ai-sl").value) || 3,
+            take_profit_pct: parseFloat(document.getElementById("ai-tp").value) || 5,
+            auto_execute: true,
+            use_llm: true,
+            model: (document.getElementById("ai-provider").value === "ollama" && (document.getElementById("ai-model").value.trim() === "" || document.getElementById("ai-model").value.trim() === "auto:fast"))
+              ? "" : (document.getElementById("ai-model").value.trim() || "auto:fast"),
+            provider: document.getElementById("ai-provider").value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "AI 分析失敗");
+        const actLabel = data.action === "buy" ? "🟢 買入" : data.action === "sell" ? "🔴 賣出" : "⚪ 觀望";
+        logEl.textContent = `[${new Date().toLocaleTimeString("zh-TW")}] ${data.symbol} @ ${data.price} → ${actLabel}｜${data.reason}`;
+        const credText = data.credibility_score !== null && data.credibility_score !== undefined
+          ? `🛡️ 新聞可信度：${data.credibility_score}%（${data.credibility_note || ''}）｜`
+          : "";
+        document.getElementById("ai-news").textContent = (credText || data.news_summary)
+          ? `${credText}📰 鉅亨/金十/幣圈摘要：${data.news_summary || ''}`
+          : "";
+        if (data.state) renderPaper(data.state);
+      } catch (err) {
+        logEl.textContent = `AI 錯誤: ${err.message}`;
+      } finally {
+        aiBusy = false;
+      }
+    }
+
+    document.getElementById("ai-toggle-btn").addEventListener("click", (e) => {
+      if (aiTimer) {
+        clearInterval(aiTimer);
+        aiTimer = null;
+        e.target.textContent = "啟動 AI 操盤";
+        e.target.style.background = "var(--accent)";
+        document.getElementById("ai-log").textContent = "狀態：已停止 AI 自動操盤";
+      } else {
+        e.target.textContent = "⏹ 停止 AI 操盤";
+        e.target.style.background = "var(--red)";
+        e.target.style.color = "#fff";
+        runAIStep();
+        aiTimer = setInterval(runAIStep, 10000);
+      }
+    });
+
+    async function scanAllMarkets(autoExec = false) {
+      const stEl = document.getElementById("scan-status");
+      stEl.textContent = autoExec ? "AI 正在掃描全市場並評估模擬下單..." : "正在更新全市場報價...";
+      try {
+        const res = await fetch("/api/ai/scan_all", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            auto_execute: autoExec,
+            order_amount: parseFloat(document.getElementById("paper-amount").value) || 400,
+            stop_loss_pct: parseFloat(document.getElementById("ai-sl").value) || 3,
+            take_profit_pct: parseFloat(document.getElementById("ai-tp").value) || 5,
+          }),
+        });
+        const data = await res.json();
+        (data.rows || []).forEach(r => { if (r.price) latestPrices[r.symbol] = r.price; });
+        const mLabel = { crypto: "幣圈", us: "美股", tw: "台股" };
+        document.getElementById("scan-tbody").innerHTML = (data.rows || []).map(r => `
+          <tr>
+            <td><span class="badge" style="background:#334155;">${mLabel[r.market] || r.market}</span></td>
+            <td><b>${r.symbol}</b> <span style="color:var(--muted); font-size:11px;">${r.label}</span></td>
+            <td>${r.price ?? '--'}</td>
+            <td class="${(r.change_pct || 0) >= 0 ? 'up' : 'down'}">${r.change_pct !== null ? (r.change_pct >= 0 ? '+' : '') + r.change_pct + '%' : '--'}</td>
+            <td>${r.rsi14 ?? '--'}</td>
+            <td>${r.bias}</td>
+            <td>${r.ai_action}</td>
+            <td><button class="ghost" style="padding:2px 8px; font-size:11px;" onclick="jumpToAsset('${r.market}','${r.symbol}')">看圖</button></td>
+          </tr>
+        `).join("");
+        if (data.state) renderPaper(data.state);
+        stEl.textContent = data.actions_taken && data.actions_taken.length
+          ? `✅ AI 已執行：${data.actions_taken.join("、")}`
+          : `更新於 ${new Date().toLocaleTimeString("zh-TW")}（共 ${(data.rows || []).length} 檔標的）`;
+      } catch (err) {
+        stEl.textContent = `掃描失敗: ${err.message}`;
+      }
+    }
+
+    function jumpToAsset(market, symbol) {
+      document.querySelectorAll("#market-tabs .tab-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.market === market);
+      });
+      currentMarket = market;
+      renderQuickSymbols(market);
+      loadSymbolList(market);
+      document.getElementById("symbol-input").value = symbol;
+      loadOHLCV();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    document.getElementById("scan-refresh-btn").addEventListener("click", () => scanAllMarkets(false));
+    document.getElementById("scan-ai-btn").addEventListener("click", () => scanAllMarkets(true));
+
+    async function refreshAutoStatus() {
+      try {
+        const res = await fetch("/api/auto/status");
+        const s = await res.json();
+        const btn = document.getElementById("scan-auto-btn");
+        btn.textContent = s.enabled ? "⚡ 即時自動操盤: 開" : "⚡ 即時自動操盤: 關";
+        btn.classList.toggle("active", !!s.enabled);
+        btn.dataset.enabled = s.enabled ? "1" : "0";
+        document.getElementById("gate-chk").checked = !!s.ai_gate;
+        if (s.ollama_model !== undefined) document.getElementById("gate-model").value = s.ollama_model || "";
+        const stEl = document.getElementById("scan-status");
+        if (s.errors && s.errors.length) {
+          stEl.textContent = `⚠️ ${s.errors[0]}`;
+        } else if (s.recent_actions && s.recent_actions.length) {
+          const a = s.recent_actions[0];
+          const wsTag = s.ws_connected ? `🟢 秒級監控中(${s.ws_ticks}筆報價)｜` : "";
+          stEl.textContent = `${wsTag}✅ 最新操作 ${new Date(a.time * 1000).toLocaleTimeString("zh-TW")}：${a.text}`;
+        } else if (s.enabled && s.ws_connected) {
+          stEl.textContent = `🟢 本地秒級監控中（已收 ${s.ws_ticks} 筆即時報價｜4H結構每${s.crypto_sec}秒同步）`;
+        } else if (s.enabled && s.crypto_last_run) {
+          stEl.textContent = `監控中（最近檢查 ${new Date(s.crypto_last_run * 1000).toLocaleTimeString("zh-TW")}）`;
+        }
+        loadPaper();
+      } catch (_) {}
+    }
+
+    document.getElementById("scan-auto-btn").addEventListener("click", async (e) => {
+      const turnOn = e.target.dataset.enabled !== "1";
+      await fetch("/api/auto/config", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: turnOn, order_amount: parseFloat(document.getElementById("paper-amount").value) || 400 })
+      });
+      refreshAutoStatus();
+    });
+    async function loadOllamaModels() {
+      try {
+        const res = await fetch("/api/ollama/models");
+        const d = await res.json();
+        const sel = document.getElementById("gate-model");
+        const cur = sel.value;
+        sel.innerHTML = '<option value="">(自動選第一個模型)</option>' +
+          (d.models || []).map(m => `<option value="${m}">${m}</option>`).join("");
+        sel.value = cur;
+        if (!d.online) sel.title = "Ollama 尚未啟動";
+        else if (!(d.models || []).length) sel.title = "Ollama 已啟動，但尚未下載任何模型";
+      } catch (_) {}
+    }
+    async function saveGateConfig() {
+      await fetch("/api/auto/config", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ai_gate: document.getElementById("gate-chk").checked,
+          ollama_model: document.getElementById("gate-model").value
+        })
+      });
+      refreshAutoStatus();
+    }
+    document.getElementById("gate-chk").addEventListener("change", saveGateConfig);
+    document.getElementById("gate-model").addEventListener("change", saveGateConfig);
+    async function loadAIMemory() {
+      try {
+        const res = await fetch("/api/ai/memory");
+        const m = await res.json();
+        const box = document.getElementById("ai-memory-box");
+        const rules = m.rules || [];
+        if (!rules.length) {
+          box.textContent = "尚無累積守則（點「立即複盤學習」可立刻從歷史平倉紀錄學習）";
+        } else {
+          box.innerHTML = rules.map((r, i) => `<div>${i + 1}. ${r}</div>`).join("");
+        }
+      } catch (_) {}
+    }
+    document.getElementById("ai-reflect-btn").addEventListener("click", async (e) => {
+      e.target.textContent = "學習中...";
+      try {
+        await fetch("/api/ai/reflect_now", { method: "POST" });
+        await loadAIMemory();
+      } finally {
+        e.target.textContent = "立即複盤學習";
+      }
+    });
+    loadAIMemory();
+    setInterval(loadAIMemory, 30000);
+
+    loadOllamaModels();
+    setInterval(loadOllamaModels, 30000);
+
+    async function refreshLiveNews() {
+      try {
+        const res = await fetch("/api/news/live");
+        const n = await res.json();
+        const el = document.getElementById("live-news-text");
+        const cred = n.ai_credibility !== null && n.ai_credibility !== undefined ? `可信度 ${n.ai_credibility}%` : "";
+        const tsStr = n.updated_at ? new Date(n.updated_at * 1000).toLocaleTimeString("zh-TW") : "";
+        const heads = (n.headlines || []).slice(0, 2).join(" ｜ ");
+        el.textContent = `[${tsStr} ${n.ai_sentiment || '分析中'} ${cred}] ${n.ai_summary || ''} ｜ ${n.fxh || ''} ｜ ${heads}`;
+      } catch (_) {}
+    }
+    refreshLiveNews();
+    setInterval(refreshLiveNews, 3000);
+
+    refreshAutoStatus();
+    setInterval(refreshAutoStatus, 2000);
+    setInterval(() => scanAllMarkets(false), 60000);
+
+    // Background live price updater for held US/TW stock positions (every 10s)
+    setInterval(async () => {
+      if (!lastPaperState || !lastPaperState.positions) return;
+      const stockItems = Object.entries(lastPaperState.positions)
+        .filter(([sym, p]) => p.market !== "crypto" && !sym.endsWith("USDT"))
+        .map(([sym, p]) => `${p.market || 'us'}:${sym}`);
+      if (!stockItems.length) return;
+      try {
+        const res = await fetch(`/api/live_prices?items=${encodeURIComponent(stockItems.join(","))}`);
+        const data = await res.json();
+        Object.entries(data.prices || {}).forEach(([sym, px]) => { latestPrices[sym] = px; });
+        updatePositionsLive();
+      } catch (_) {}
+    }, 10000);
+
+    // Init
+    renderQuickSymbols("crypto");
+    loadSymbolList("crypto");
+    loadOHLCV();
+    loadPaper();
+    scanAllMarkets(false);
+  </script>
+</body>
+</html>

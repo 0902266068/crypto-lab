@@ -1,0 +1,584 @@
+from typing import Any, Dict, List
+import numpy as np
+import pandas as pd
+
+
+def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    d = df.copy()
+    close = d["close"]
+
+    d["ma7"] = close.rolling(7).mean()
+    d["ma25"] = close.rolling(25).mean()
+    d["ema20"] = close.ewm(span=20, adjust=False).mean()
+    d["ema50"] = close.ewm(span=50, adjust=False).mean()
+
+    # RSI(14)
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    d["rsi14"] = 100 - (100 / (1 + rs))
+
+    # MACD(12, 26, 9)
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    d["macd"] = ema12 - ema26
+    d["macd_signal"] = d["macd"].ewm(span=9, adjust=False).mean()
+    d["macd_hist"] = d["macd"] - d["macd_signal"]
+
+    # Bollinger Bands(20, 2)
+    bb_mid = close.rolling(20).mean()
+    bb_std = close.rolling(20).std()
+    d["bb_mid"] = bb_mid
+    d["bb_upper"] = bb_mid + 2 * bb_std
+    d["bb_lower"] = bb_mid - 2 * bb_std
+
+    return d
+
+
+def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
+    if df.empty or len(df) < 2:
+        return {"signals": ["數據不足，無法分析"], "bias": "中性"}
+
+    last = df.iloc[-1]
+    prev = df.iloc[-2]
+    price = float(last["close"])
+    prev_price = float(prev["close"])
+    change_pct = ((price - prev_price) / prev_price * 100) if prev_price else 0.0
+
+    signals: List[str] = []
+    score = 0
+
+    # MA trend
+    ma7 = last.get("ma7")
+    ma25 = last.get("ma25")
+    if pd.notna(ma7) and pd.notna(ma25):
+        if ma7 > ma25:
+            signals.append("均線多頭排列（MA7 > MA25），短線偏多")
+            score += 1
+        else:
+            signals.append("均線空頭排列（MA7 < MA25），短線偏弱")
+            score -= 1
+
+    # RSI
+    rsi = last.get("rsi14")
+    if pd.notna(rsi):
+        if rsi < 30:
+            signals.append(f"RSI(14) = {rsi:.1f}（超賣區，留意反彈機會）")
+            score += 1
+        elif rsi > 70:
+            signals.append(f"RSI(14) = {rsi:.1f}（超買區，留意回調風險）")
+            score -= 1
+        else:
+            signals.append(f"RSI(14) = {rsi:.1f}（中性區間）")
+
+    # MACD
+    macd_h = last.get("macd_hist")
+    prev_h = prev.get("macd_hist")
+    if pd.notna(macd_h) and pd.notna(prev_h):
+        if prev_h <= 0 < macd_h:
+            signals.append("MACD 柱狀體由負轉正（黃金交叉訊號）")
+            score += 1
+        elif prev_h >= 0 > macd_h:
+            signals.append("MACD 柱狀體由正轉負（死亡交叉訊號）")
+            score -= 1
+        elif macd_h > 0:
+            signals.append("MACD 處於多頭動能區")
+        else:
+            signals.append("MACD 處於空頭動能區")
+
+    # Bollinger
+    bb_u = last.get("bb_upper")
+    bb_l = last.get("bb_lower")
+    if pd.notna(bb_u) and pd.notna(bb_l):
+        if price >= bb_u:
+            signals.append("價格觸及布林上軌，短線乖離偏大")
+        elif price <= bb_l:
+            signals.append("價格觸及布林下軌，短線可能超跌")
+
+    recent = df.tail(30)
+    support = float(recent["low"].min())
+    resistance = float(recent["high"].max())
+
+    # Fibonacci Retracement (last 60 bars swing high / low)
+    fib_win = df.tail(60)
+    fib_high = float(fib_win["high"].max())
+    fib_low = float(fib_win["low"].min())
+    diff = fib_high - fib_low
+    fib_levels = {
+        "0": round(fib_high, 6),
+        "0.236": round(fib_high - diff * 0.236, 6),
+        "0.382": round(fib_high - diff * 0.382, 6),
+        "0.5": round(fib_high - diff * 0.500, 6),
+        "0.618": round(fib_high - diff * 0.618, 6),
+        "0.786": round(fib_high - diff * 0.786, 6),
+        "1": round(fib_low, 6),
+    }
+    fib_ext = {
+        "1.13": round(fib_high + diff * 0.13, 6),
+        "1.272": round(fib_high + diff * 0.272, 6),
+        "1.414": round(fib_high + diff * 0.414, 6),
+        "1.618": round(fib_high + diff * 0.618, 6),
+    }
+    # Reverse usage (downtrend view): downside extension targets below the swing low,
+    # and bounce-resistance retracement levels measured from the swing low upward.
+    fib_down_ext = {
+        "1.13": round(fib_low - diff * 0.13, 6),
+        "1.272": round(fib_low - diff * 0.272, 6),
+        "1.414": round(fib_low - diff * 0.414, 6),
+    }
+    fib_bounce = {
+        "0.382": round(fib_low + diff * 0.382, 6),
+        "0.5": round(fib_low + diff * 0.5, 6),
+        "0.618": round(fib_low + diff * 0.618, 6),
+        "0.786": round(fib_low + diff * 0.786, 6),
+    }
+    if diff > 0:
+        retr = (fib_high - price) / diff
+        if 0.382 <= retr <= 0.618:
+            signals.append(f"斐波那契回撤 {retr:.3f}（位於 0.382~0.618 黃金分割支撐/轉折區）")
+        elif retr < 0.236:
+            signals.append(f"斐波那契回撤 {retr:.3f}（接近 0~0.236 波段高點壓力區）")
+        elif retr > 0.786:
+            signals.append(f"斐波那契回撤 {retr:.3f}（接近 0.786~1 波段低點防守區）")
+        else:
+            signals.append(f"斐波那契回撤 {retr:.3f}")
+
+    if score >= 2:
+        bias = "偏多"
+    elif score <= -2:
+        bias = "偏空"
+    else:
+        bias = "震盪中性"
+
+    return {
+        "price": round(price, 6),
+        "change_pct": round(change_pct, 2),
+        "rsi14": round(float(rsi), 2) if pd.notna(rsi) else None,
+        "ma7": round(float(ma7), 6) if pd.notna(ma7) else None,
+        "ma25": round(float(ma25), 6) if pd.notna(ma25) else None,
+        "macd": round(float(last["macd"]), 6) if pd.notna(last.get("macd")) else None,
+        "support": round(support, 6),
+        "resistance": round(resistance, 6),
+        "fibonacci": fib_levels,
+        "fibonacci_ext": fib_ext,
+        "fibonacci_down_ext": fib_down_ext,
+        "fibonacci_bounce": fib_bounce,
+        "candle": detect_candle_signals(df),
+        "trend": detect_trend(df),
+        "volume_price": analyze_volume_price(df),
+        "reversal_123": detect_123_reversal(df),
+        "bias": bias,
+        "signals": signals,
+    }
+
+
+
+def detect_candle_signals(df: pd.DataFrame) -> Dict[str, Any]:
+    """Naked-candle reading on the LAST CLOSED bar (second-to-last row; the last row may still be forming)."""
+    if df is None or len(df) < 4:
+        return {"patterns": [], "bias": "neutral", "text": "K線不足"}
+    cur = df.iloc[-2]
+    prev = df.iloc[-3]
+    o, h, l, c = float(cur["open"]), float(cur["high"]), float(cur["low"]), float(cur["close"])
+    po, pc = float(prev["open"]), float(prev["close"])
+    rng = max(h - l, 1e-12)
+    body = abs(c - o)
+    upper = h - max(o, c)
+    lower = min(o, c) - l
+    patterns: List[str] = []
+    bull, bear = 0, 0
+
+    if upper >= 2 * body and upper >= 0.5 * rng:
+        patterns.append("長上影線（上方賣壓重，反轉K）")
+        bear += 1 if c >= o else 2
+    if lower >= 2 * body and lower >= 0.5 * rng:
+        patterns.append("長下影線（下方有承接，止跌訊號）")
+        bull += 2 if c >= o else 1
+    if pc > po and c < o and o >= pc and c <= po:
+        patterns.append("陰包陽（空頭強勢）")
+        bear += 2
+    if pc < po and c > o and o <= pc and c >= po:
+        patterns.append("陽包陰（多頭強勢）")
+        bull += 2
+    if body / rng >= 0.6 and c > o:
+        patterns.append("實體長陽（買盤強）")
+        bull += 1
+    if body / rng >= 0.6 and c < o:
+        patterns.append("實體長陰（賣盤強）")
+        bear += 1
+
+    bias = "bullish" if bull > bear else "bearish" if bear > bull else "neutral"
+    return {
+        "patterns": patterns,
+        "bias": bias,
+        "text": "、".join(patterns) if patterns else "無明顯K線訊號",
+    }
+
+
+def detect_trend(df: pd.DataFrame) -> Dict[str, Any]:
+    """Higher-high/higher-low structure + position vs MA25 to judge the trend of a timeframe."""
+    if df is None or len(df) < 30:
+        return {"direction": "range", "text": "資料不足"}
+    n = min(len(df), 60)
+    win = df.tail(n)
+    half = n // 2
+    first, second = win.iloc[:half], win.iloc[half:]
+    hh = float(second["high"].max()) > float(first["high"].max())
+    hl = float(second["low"].min()) > float(first["low"].min())
+    lh = float(second["high"].max()) < float(first["high"].max())
+    ll = float(second["low"].min()) < float(first["low"].min())
+    ma25 = float(df["close"].tail(25).mean())
+    price = float(df.iloc[-1]["close"])
+    if hh and hl and price >= ma25:
+        return {"direction": "up", "text": "上升趨勢（高低點墊高、站上MA25）"}
+    if lh and ll and price <= ma25:
+        return {"direction": "down", "text": "下降趨勢（高低點下移、跌破MA25）"}
+    return {"direction": "range", "text": "盤整／趨勢不明確"}
+
+
+def analyze_volume_price(df: pd.DataFrame) -> Dict[str, Any]:
+    """Price-volume reading on the last closed bar."""
+    if df is None or len(df) < 30:
+        return {"labels": [], "bias": "neutral", "text": "資料不足"}
+    cur = df.iloc[-2]
+    prev = df.iloc[-3]
+    base = df["volume"].iloc[-23:-3].astype(float)
+    avg = float(base.mean()) if len(base) >= 10 else 0.0
+    if avg <= 0:
+        return {"labels": [], "bias": "neutral", "text": "量能資料不足"}
+    ratio = float(cur["volume"]) / avg
+    price_up = float(cur["close"]) > float(prev["close"])
+    win = df.iloc[-62:-2]
+    lo, hi = float(win["low"].min()), float(win["high"].max())
+    pos = (float(cur["close"]) - lo) / (hi - lo) if hi > lo else 0.5
+    high_zone, low_zone = pos >= 0.8, pos <= 0.3
+    spike = ratio >= 2
+    cd = detect_candle_signals(df)
+    uptrend = detect_trend(df).get("direction") == "up"
+
+    labels: List[str] = []
+    if price_up and ratio >= 1.2:
+        labels.append("價漲量增（多方健康）")
+    elif price_up and ratio <= 0.8:
+        labels.append("價漲量縮（上漲無力）")
+    elif (not price_up) and ratio <= 0.8:
+        labels.append("價跌量縮（賣壓減輕）")
+    elif (not price_up) and ratio >= 1.5:
+        labels.append("價跌量增（賣壓沉重）")
+    if spike:
+        labels.append(f"爆量（約均量{ratio:.1f}倍）")
+
+    bearish = bullish = False
+    if high_zone and spike and cd["bias"] == "bearish":
+        bearish = True
+        labels.append("高檔爆量＋反轉K（見頂警訊）")
+    elif high_zone and price_up and ratio <= 0.8:
+        bearish = True
+        labels.append("高檔價漲量縮背離")
+    elif (not price_up) and ratio >= 1.5 and not low_zone:
+        bearish = True
+    if low_zone and spike and cd["bias"] == "bullish":
+        bullish = True
+        labels.append("低檔爆量止跌（換手訊號）")
+    elif (not price_up) and ratio <= 0.8 and uptrend and not high_zone:
+        bullish = True
+        labels.append("多頭回檔量縮（健康回調）")
+
+    bias = "bearish" if bearish else "bullish" if bullish else "neutral"
+    return {
+        "labels": labels,
+        "bias": bias,
+        "volume_ratio": round(ratio, 2),
+        "text": "、".join(labels) if labels else "量價無明顯訊號",
+    }
+
+
+def _pivots(d: pd.DataFrame, k: int = 3):
+    highs, lows = [], []
+    for i in range(k, len(d) - k):
+        seg_h = d["high"].iloc[i - k:i + k + 1]
+        seg_l = d["low"].iloc[i - k:i + k + 1]
+        if float(d["high"].iloc[i]) >= float(seg_h.max()):
+            highs.append((i, float(d["high"].iloc[i])))
+        if float(d["low"].iloc[i]) <= float(seg_l.min()):
+            lows.append((i, float(d["low"].iloc[i])))
+    return highs, lows
+
+
+def detect_123_reversal(df: pd.DataFrame) -> Dict[str, Any]:
+    """Sperandeo 123 rule on closed bars. Bearish: lower high (2) then close below the pullback low (3).
+    Bullish: higher low (2) then close above the rally high (3)."""
+    out = {"bearish": False, "bullish": False, "text": "未見123反轉結構"}
+    if df is None or len(df) < 25:
+        return out
+    d = df.iloc[:-1].tail(80).reset_index(drop=True)
+    highs, lows = _pivots(d)
+    close = float(d["close"].iloc[-1])
+    if len(highs) >= 2:
+        h1, h2 = highs[-2], highs[-1]
+        if h2[1] < h1[1]:
+            between = [p for p in lows if h1[0] < p[0] < h2[0]] or [p for p in lows if p[0] > h1[0]]
+            if between:
+                trigger = min(p[1] for p in between)
+                if close < trigger:
+                    out["bearish"] = True
+                    out["text"] = f"123 空頭反轉成立（高點降低且收盤跌破回檔低點 {trigger:.4f}）"
+    if not out["bearish"] and len(lows) >= 2:
+        l1, l2 = lows[-2], lows[-1]
+        if l2[1] > l1[1]:
+            between = [p for p in highs if l1[0] < p[0] < l2[0]] or [p for p in highs if p[0] > l1[0]]
+            if between:
+                trigger = max(p[1] for p in between)
+                if close > trigger:
+                    out["bullish"] = True
+                    out["text"] = f"123 多頭反轉成立（低點墊高且收盤突破反彈高點 {trigger:.4f}）"
+    return out
+
+
+def learn_fibonacci_stats(df: pd.DataFrame, lookback: int = 40, forward: int = 6) -> str:
+    """Automatically learn which Fibonacci retracement level has the highest bounce win-rate on this asset."""
+    if df is None or len(df) < lookback + forward + 5:
+        return "歷史樣本不足，暫無統計"
+    stats = {lvl: {"hits": 0, "wins": 0, "ret_sum": 0.0} for lvl in (0.382, 0.5, 0.618, 0.786)}
+    for i in range(lookback, len(df) - forward):
+        win = df.iloc[i - lookback:i]
+        hi = float(win["high"].max())
+        lo = float(win["low"].min())
+        diff = hi - lo
+        if diff <= 0:
+            continue
+        close_p = float(df.iloc[i]["close"])
+        future_p = float(df.iloc[i + forward]["close"])
+        ret = (future_p - close_p) / close_p * 100
+        for lvl in stats:
+            target_p = hi - diff * lvl
+            if abs(close_p - target_p) / target_p <= 0.008:
+                stats[lvl]["hits"] += 1
+                stats[lvl]["ret_sum"] += ret
+                if ret > 0:
+                    stats[lvl]["wins"] += 1
+    parts = []
+    for lvl, s in stats.items():
+        if s["hits"] >= 2:
+            wr = s["wins"] / s["hits"] * 100
+            avg_r = s["ret_sum"] / s["hits"]
+            parts.append(f"Fib {lvl}: 觸及{s['hits']}次, 勝率{wr:.0f}%, 平均報酬{avg_r:+.2f}%")
+    return "；".join(parts) if parts else "近期未多次觸及同一斐波位"
+
+
+def run_backtest(
+    df: pd.DataFrame,
+    strategy: str = "ma_cross",
+    initial_capital: float = 2000.0,
+    fee_rate: float = 0.001,
+    params: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    params = params or {}
+    d = compute_indicators(df).reset_index(drop=True)
+    if len(d) < 30:
+        raise ValueError("K 線資料過少，無法執行回測（至少需要 30 根 K 線）。")
+
+    cash = float(initial_capital)
+    qty = 0.0
+    entry_price = 0.0
+    total_fees = 0.0
+    trades: List[Dict[str, Any]] = []
+    equity_curve: List[Dict[str, Any]] = []
+
+    if strategy == "ma_cross":
+        fast_n = int(params.get("fast", 7))
+        slow_n = int(params.get("slow", 25))
+        fast = d["close"].rolling(fast_n).mean()
+        slow = d["close"].rolling(slow_n).mean()
+
+        for i in range(1, len(d)):
+            price = float(d.loc[i, "close"])
+            ts = int(d.loc[i, "time"])
+            if pd.notna(fast.iloc[i]) and pd.notna(slow.iloc[i]) and pd.notna(fast.iloc[i - 1]) and pd.notna(slow.iloc[i - 1]):
+                # Golden cross -> Buy
+                if fast.iloc[i - 1] <= slow.iloc[i - 1] and fast.iloc[i] > slow.iloc[i] and qty == 0 and cash > 0:
+                    fee = cash * fee_rate
+                    qty = (cash - fee) / price
+                    entry_price = price
+                    total_fees += fee
+                    cash = 0.0
+                    trades.append({
+                        "time": ts, "side": "buy", "price": round(price, 6),
+                        "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None,
+                        "reason": f"MA{fast_n} 上穿 MA{slow_n}"
+                    })
+                # Death cross -> Sell
+                elif fast.iloc[i - 1] >= slow.iloc[i - 1] and fast.iloc[i] < slow.iloc[i] and qty > 0:
+                    gross = qty * price
+                    fee = gross * fee_rate
+                    pnl = (price - entry_price) * qty - fee
+                    cash = gross - fee
+                    total_fees += fee
+                    trades.append({
+                        "time": ts, "side": "sell", "price": round(price, 6),
+                        "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4),
+                        "reason": f"MA{fast_n} 下穿 MA{slow_n}"
+                    })
+                    qty = 0.0
+            equity_curve.append({"time": ts, "equity": round(cash + qty * price, 4)})
+
+    elif strategy == "rsi_reversion":
+        low_th = float(params.get("rsi_buy", 30))
+        high_th = float(params.get("rsi_sell", 70))
+        for i in range(1, len(d)):
+            price = float(d.loc[i, "close"])
+            ts = int(d.loc[i, "time"])
+            rsi = d.loc[i, "rsi14"]
+            if pd.notna(rsi):
+                if rsi <= low_th and qty == 0 and cash > 0:
+                    fee = cash * fee_rate
+                    qty = (cash - fee) / price
+                    entry_price = price
+                    total_fees += fee
+                    cash = 0.0
+                    trades.append({
+                        "time": ts, "side": "buy", "price": round(price, 6),
+                        "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None,
+                        "reason": f"RSI={rsi:.1f} <= {low_th}"
+                    })
+                elif rsi >= high_th and qty > 0:
+                    gross = qty * price
+                    fee = gross * fee_rate
+                    pnl = (price - entry_price) * qty - fee
+                    cash = gross - fee
+                    total_fees += fee
+                    trades.append({
+                        "time": ts, "side": "sell", "price": round(price, 6),
+                        "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4),
+                        "reason": f"RSI={rsi:.1f} >= {high_th}"
+                    })
+                    qty = 0.0
+            equity_curve.append({"time": ts, "equity": round(cash + qty * price, 4)})
+
+    elif strategy == "grid":
+        grids = max(3, min(30, int(params.get("grids", 8))))
+        low_p = float(d["low"].min())
+        high_p = float(d["high"].max())
+        step = (high_p - low_p) / grids if high_p > low_p else 1.0
+        levels = [low_p + i * step for i in range(grids + 1)]
+        alloc = initial_capital / (grids / 2)
+        last_lvl = int((float(d.loc[0, "close"]) - low_p) / step) if step > 0 else 0
+        avg_cost = 0.0
+
+        for i in range(1, len(d)):
+            price = float(d.loc[i, "close"])
+            ts = int(d.loc[i, "time"])
+            cur_lvl = max(0, min(grids, int((price - low_p) / step))) if step > 0 else 0
+
+            if cur_lvl < last_lvl and cash >= alloc * 0.5:
+                spend = min(cash, alloc)
+                fee = spend * fee_rate
+                bought = (spend - fee) / price
+                total_cost = avg_cost * qty + (spend - fee)
+                qty += bought
+                avg_cost = total_cost / qty if qty > 0 else price
+                cash -= spend
+                total_fees += fee
+                trades.append({
+                    "time": ts, "side": "buy", "price": round(price, 6),
+                    "qty": round(bought, 6), "fee": round(fee, 4), "pnl": None,
+                    "reason": f"網格下跌買入 (格 {cur_lvl})"
+                })
+                last_lvl = cur_lvl
+            elif cur_lvl > last_lvl and qty > 0:
+                sell_qty = min(qty, alloc / price)
+                gross = sell_qty * price
+                fee = gross * fee_rate
+                pnl = (price - avg_cost) * sell_qty - fee
+                qty -= sell_qty
+                cash += gross - fee
+                total_fees += fee
+                trades.append({
+                    "time": ts, "side": "sell", "price": round(price, 6),
+                    "qty": round(sell_qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4),
+                    "reason": f"網格上漲賣出 (格 {cur_lvl})"
+                })
+                last_lvl = cur_lvl
+
+            equity_curve.append({"time": ts, "equity": round(cash + qty * price, 4)})
+
+    elif strategy == "fib_retracement":
+        lookback = int(params.get("lookback", 50))
+        for i in range(lookback, len(d)):
+            price = float(d.loc[i, "close"])
+            ts = int(d.loc[i, "time"])
+            win = d.iloc[i - lookback:i]
+            hi = float(win["high"].max())
+            lo = float(win["low"].min())
+            diff = hi - lo
+            if diff > 0:
+                fib_618 = hi - diff * 0.618
+                fib_236 = hi - diff * 0.236
+                fib_786 = hi - diff * 0.786
+                # Buy near 0.618 golden support
+                if price <= fib_618 and price >= fib_786 and qty == 0 and cash > 0:
+                    fee = cash * fee_rate
+                    qty = (cash - fee) / price
+                    entry_price = price
+                    total_fees += fee
+                    cash = 0.0
+                    trades.append({
+                        "time": ts, "side": "buy", "price": round(price, 6),
+                        "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None,
+                        "reason": "回測 Fib 0.618 黃金分割支撐買入"
+                    })
+                # Sell at 0.236 target or stop-loss below 0.786
+                elif qty > 0 and (price >= fib_236 or price < fib_786):
+                    gross = qty * price
+                    fee = gross * fee_rate
+                    pnl = (price - entry_price) * qty - fee
+                    cash = gross - fee
+                    total_fees += fee
+                    reason = "觸及 Fib 0.236 獲利了結" if price >= fib_236 else "跌破 Fib 0.786 停損出場"
+                    trades.append({
+                        "time": ts, "side": "sell", "price": round(price, 6),
+                        "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4),
+                        "reason": reason
+                    })
+                    qty = 0.0
+            equity_curve.append({"time": ts, "equity": round(cash + qty * price, 4)})
+    else:
+        raise ValueError(f"不支援的策略: {strategy}")
+
+    final_price = float(d.iloc[-1]["close"])
+    first_price = float(d.iloc[0]["close"])
+    final_equity = cash + qty * final_price
+    total_return_pct = ((final_equity - initial_capital) / initial_capital * 100) if initial_capital else 0.0
+    buy_and_hold_pct = ((final_price - first_price) / first_price * 100) if first_price else 0.0
+
+    # Win rate & max drawdown
+    sell_trades = [t for t in trades if t["side"] == "sell" and t["pnl"] is not None]
+    wins = sum(1 for t in sell_trades if t["pnl"] > 0)
+    win_rate = (wins / len(sell_trades) * 100) if sell_trades else 0.0
+
+    peak = initial_capital
+    max_dd = 0.0
+    for pt in equity_curve:
+        eq = pt["equity"]
+        if eq > peak:
+            peak = eq
+        dd = (peak - eq) / peak * 100 if peak > 0 else 0.0
+        if dd > max_dd:
+            max_dd = dd
+
+    return {
+        "strategy": strategy,
+        "metrics": {
+            "initial_capital": round(initial_capital, 2),
+            "final_equity": round(final_equity, 2),
+            "total_return_pct": round(total_return_pct, 2),
+            "buy_and_hold_pct": round(buy_and_hold_pct, 2),
+            "win_rate_pct": round(win_rate, 2),
+            "max_drawdown_pct": round(max_dd, 2),
+            "total_trades": len(trades),
+            "total_fees": round(total_fees, 4),
+        },
+        "trades": trades,
+        "equity_curve": equity_curve,
+    }

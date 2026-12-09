@@ -1,0 +1,762 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import re
+import threading
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+import httpx
+
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+MEMORY_FILE = Path(__file__).resolve().parent.parent / "data" / "ai_memory.json"
+_MEMORY_LOCK = threading.Lock()
+_NEWS_CACHE: Dict[str, Tuple[float, Dict[str, List[str]]]] = {}
+NEWS_CACHE_TTL = 5.0  # seconds (near real-time news sync)
+_FXH_CACHE: Dict[str, Any] = {"ts": 0.0, "coins": {}, "fng": ""}
+FXH_CACHE_TTL = 10.0
+
+
+def fetch_feixiaohao_info(symbol: str) -> str:
+    """Fetch Feixiaohao (非小號) coin rank/volume/turnover + Crypto Fear & Greed Index (cached 60s)."""
+    now = time.time()
+    if now - _FXH_CACHE["ts"] >= FXH_CACHE_TTL:
+        coins_map: Dict[str, Dict[str, Any]] = {}
+        fng_txt = ""
+        with httpx.Client(timeout=5.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            try:
+                r = client.get("https://dncapi.flink1.com/api/coin/web-coinrank?page=1&type=-1&pagesize=100&webp=1")
+                if r.status_code == 200:
+                    for idx, it in enumerate(r.json().get("data", []), start=1):
+                        name = str(it.get("name", "")).upper()
+                        if name:
+                            coins_map[name] = {
+                                "rank": idx,
+                                "chg24": it.get("change_percent"),
+                                "vol_usd": it.get("vol_usd"),
+                                "mcap_usd": it.get("market_value_usd"),
+                                "turnover": it.get("turnoverrate"),
+                            }
+            except Exception:
+                pass
+            try:
+                rf = client.get("https://api.alternative.me/fng/?limit=1")
+                if rf.status_code == 200:
+                    d0 = (rf.json().get("data") or [{}])[0]
+                    if d0.get("value"):
+                        fng_txt = f"全網恐慌貪婪指數 {d0['value']}/100 ({d0.get('value_classification', '')})"
+            except Exception:
+                pass
+        if coins_map:
+            _FXH_CACHE["coins"] = coins_map
+        if fng_txt:
+            _FXH_CACHE["fng"] = fng_txt
+        _FXH_CACHE["ts"] = now
+
+    base_sym = symbol.upper().replace("USDT", "").replace("USD", "").replace(".TW", "").replace(".TWO", "")
+    info = _FXH_CACHE["coins"].get(base_sym)
+    parts = []
+    if info:
+        vol_b = (float(info["vol_usd"]) / 1e8) if info.get("vol_usd") else 0.0
+        parts.append(
+            f"非小號排名#{info['rank']}、24H漲跌{info.get('chg24')}%、24H成交額約{vol_b:.1f}億美元、換手率{info.get('turnover')}%"
+        )
+    if _FXH_CACHE["fng"]:
+        parts.append(_FXH_CACHE["fng"])
+    return "；".join(parts) if parts else "暫無非小號數據"
+
+
+def load_ai_memory() -> Dict[str, Any]:
+    with _MEMORY_LOCK:
+        if not MEMORY_FILE.exists():
+            return {"rules": [], "reviews": [], "updated_at": None}
+        try:
+            return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return {"rules": [], "reviews": [], "updated_at": None}
+
+
+def save_ai_memory(mem: Dict[str, Any]) -> None:
+    with _MEMORY_LOCK:
+        MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        MEMORY_FILE.write_text(json.dumps(mem, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def format_ai_memory() -> str:
+    mem = load_ai_memory()
+    rules = mem.get("rules") or []
+    if not rules:
+        return "（尚無累積守則，平倉後將自動複盤學習）"
+    return "\n".join(f"{i+1}. {r}" for i, r in enumerate(rules[:10]))
+
+
+def freellm_chat_json(prompt: str, model: str = "", timeout: float = 25.0) -> Tuple[Dict[str, Any] | None, str, str]:
+    """Call FreeLLMAPI expecting JSON (zero local GPU usage)."""
+    env = load_env()
+    api_key = env.get("FREELLMAPI_KEY", "").strip()
+    if not api_key:
+        return None, "未設定 FREELLMAPI_KEY", ""
+    base_url = _detect_base_url(env)
+    use_model = (model or env.get("FREELLMAPI_MODEL", "auto:fast")).strip()
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            r = client.post(
+                f"{base_url}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"model": use_model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
+            )
+            if r.status_code >= 400:
+                return None, f"FreeLLMAPI HTTP {r.status_code}", use_model
+            txt = r.json()["choices"][0]["message"]["content"].strip()
+            m = re.search(r"\{.*\}", txt, re.S)
+            if not m:
+                return None, "FreeLLMAPI 回應無法解析", use_model
+            return json.loads(m.group(0)), "", use_model
+    except Exception as e:
+        return None, f"FreeLLMAPI 連線失敗: {str(e)[:60]}", use_model
+
+
+def reflect_on_trades(trades: List[Dict[str, Any]], model: str = "auto:fast") -> Dict[str, Any]:
+    """Use FreeLLMAPI (0% local GPU load) to reflect on recent closed trades into ai_memory.json."""
+    closed = [t for t in (trades or []) if t.get("pnl") is not None][:10]
+    mem = load_ai_memory()
+    if not closed:
+        return mem
+    summary_lines = []
+    for t in closed:
+        pnl = float(t["pnl"])
+        tag = "獲利" if pnl > 0 else "虧損"
+        summary_lines.append(f"- {t.get('symbol')} {tag} {pnl:+.2f} @ {t.get('price')}｜{str(t.get('note',''))[:65]}")
+    existing = "\n".join(f"- {r}" for r in (mem.get("rules") or [])[:8]) or "無"
+    prompt = f"""你是正在自我進化的專業波段操盤手，請複盤以下最近已平倉的模擬交易紀錄，結合原有守則，提煉出 3 到 6 條最精簡、可直接執行的「實戰操盤守則」（每條 25 字內，繁體中文），幫助未來提高勝率、避開重複虧損。
+
+【原有守則】
+{existing}
+
+【最近已平倉紀錄】
+{chr(10).join(summary_lines)}
+
+請嚴格只回傳 JSON：
+{{"rules": ["守則1", "守則2", ...], "summary": "一句話總結本次複盤重點(40字內)"}}"""
+    data, err, used = freellm_chat_json(prompt, "auto:fast", timeout=30.0)
+    if data and isinstance(data.get("rules"), list):
+        clean_rules = [str(x).strip() for x in data["rules"] if str(x).strip()][:10]
+        if clean_rules:
+            mem["rules"] = clean_rules
+            mem["updated_at"] = int(time.time())
+            mem["model"] = used
+            reviews = mem.get("reviews") or []
+            reviews.insert(0, {
+                "time": int(time.time()),
+                "model": used,
+                "summary": str(data.get("summary", "完成自動複盤"))[:80],
+            })
+            mem["reviews"] = reviews[:15]
+            save_ai_memory(mem)
+    return mem
+
+
+def reflect_and_learn_async(trades: List[Dict[str, Any]], model: str = "qwen3.5:9b") -> None:
+    threading.Thread(target=reflect_on_trades, args=(trades, model), daemon=True, name="ai-reflect").start()
+
+
+def load_env() -> Dict[str, str]:
+    env: Dict[str, str] = dict(os.environ)
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip()
+    return env
+
+
+def _parse_rss_titles(xml_text: str, limit: int = 5) -> List[str]:
+    titles: List[str] = []
+    try:
+        root = ET.fromstring(xml_text)
+        for item in root.findall(".//item")[:limit]:
+            t = item.findtext("title")
+            if t:
+                titles.append(t.strip())
+    except Exception:
+        pass
+    return titles
+
+
+def _fetch_cnyes_category(category: str = "us_stock", limit: int = 3) -> List[str]:
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            r = client.get(
+                f"https://api.cnyes.com/media/api/v1/newslist/category/{category}",
+                params={"limit": limit},
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            if r.status_code == 200:
+                items = r.json().get("items", {}).get("data", [])
+                return [it.get("title", "").strip() for it in items if it.get("title")][:limit]
+    except Exception:
+        pass
+    return []
+
+
+def _fetch_cnyes_headlines(limit: int = 4) -> List[str]:
+    return _fetch_cnyes_category("us_stock", limit)
+
+
+def _fetch_cryptocompare_news(limit: int = 4) -> List[str]:
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            r = client.get("https://min-api.cryptocompare.com/data/v2/news/?lang=EN", headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200:
+                items = r.json().get("Data", [])
+                return [it.get("title", "").strip() for it in items if it.get("title")][:limit]
+    except Exception:
+        pass
+    return []
+
+
+def fetch_market_news(market: str, symbol: str) -> Dict[str, List[str]]:
+    """Fetch news in parallel from cnyes (美股/國際宏觀), CryptoCompare (幣圈), and symbol/X feeds."""
+    cache_key = f"{market}:{symbol}"
+    now = time.time()
+    cached = _NEWS_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < NEWS_CACHE_TTL:
+        return cached[1]
+
+    clean_sym = symbol.replace("USDT", "").replace(".TW", "").replace(".TWO", "")
+    social_url = f"https://news.google.com/rss/search?q={clean_sym}+OR+{clean_sym}+crypto+OR+{clean_sym}+stock&hl=en-US&gl=US&ceid=US:en"
+
+    def _get_rss(url: str) -> List[str]:
+        try:
+            with httpx.Client(timeout=4.0, follow_redirects=True) as client:
+                r = client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+                if r.status_code == 200:
+                    return _parse_rss_titles(r.text, limit=4)
+        except Exception:
+            pass
+        return []
+
+    results: Dict[str, List[str]] = {"cnyes": [], "jin10": [], "crypto": [], "symbol_social": []}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        fut_us = ex.submit(_fetch_cnyes_category, "us_stock", 3)
+        fut_macro = ex.submit(_fetch_cnyes_category, "wd_macro", 3)
+        fut_crypto = ex.submit(_fetch_cryptocompare_news, 3)
+        fut_soc = ex.submit(_get_rss, social_url)
+        results["cnyes"] = fut_us.result()
+        results["jin10"] = fut_macro.result()
+        results["crypto"] = fut_crypto.result()
+        results["symbol_social"] = fut_soc.result()
+
+    _NEWS_CACHE[cache_key] = (now, results)
+    return results
+
+
+def evaluate_news_credibility_fallback(news: Dict[str, List[str]]) -> Tuple[int, str]:
+    """Rule-based credibility check when LLM is offline."""
+    all_titles = (
+        news.get("cnyes", []) + news.get("jin10", []) +
+        news.get("crypto", []) + news.get("symbol_social", [])
+    )
+    if not all_titles:
+        return 50, "目前未抓到即時新聞，僅依技術指標判斷"
+    rumor_words = ["傳聞", "網傳", "疑似", "小道", "暴漲100倍", "內幕", "rumor", "unconfirmed", "leak", "alleged"]
+    rumor_hits = sum(1 for t in all_titles if any(w in t.lower() for w in rumor_words))
+    official_count = len(news.get("cnyes", [])) + len(news.get("jin10", [])) + len(news.get("crypto", []))
+    score = 80 if official_count >= 3 else 65
+    score = max(20, score - rumor_hits * 15)
+    note = f"來源含鉅亨網({len(news.get('cnyes',[]))})、金十數據({len(news.get('jin10',[]))})、CoinDesk({len(news.get('crypto',[]))})"
+    if rumor_hits:
+        note += f"；偵測到 {rumor_hits} 則疑似未證實傳聞，已降低權重"
+    else:
+        note += "；未見明顯謠言字眼"
+    return score, note
+
+
+def _detect_base_url(env: Dict[str, str]) -> str:
+    custom = env.get("FREELLMAPI_BASE_URL", "").strip()
+    if custom:
+        return custom.rstrip("/")
+    # Auto-probe desktop app (31415) then self-hosted (3001)
+    for port in (31415, 3001):
+        base = f"http://127.0.0.1:{port}"
+        try:
+            with httpx.Client(timeout=1.5) as client:
+                r = client.get(f"{base}/v1/models")
+                if r.status_code in (200, 401):
+                    return base
+        except Exception:
+            continue
+    return "http://127.0.0.1:3001"
+
+
+def _ollama_chat_json(prompt: str, model: str = "", timeout: float = 60.0) -> Tuple[Dict[str, Any] | None, str, str]:
+    """Call local Ollama /api/chat expecting a JSON answer. Returns (parsed, error, model_used)."""
+    env = load_env()
+    base = (env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
+    use_model = (model or env.get("OLLAMA_MODEL", "")).strip()
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            if not use_model:
+                tags = client.get(f"{base}/api/tags").json().get("models", [])
+                if not tags:
+                    return None, "Ollama 尚未安裝任何模型（請先下載模型）", ""
+                use_model = tags[0]["name"]
+            r = client.post(
+                f"{base}/api/chat",
+                json={
+                    "model": use_model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": False,
+                    "format": "json",
+                    "think": False,
+                    "keep_alive": "30m",
+                    "options": {"temperature": 0.2, "num_ctx": 4096},
+                },
+            )
+            if r.status_code >= 400:
+                return None, f"Ollama HTTP {r.status_code}: {r.text[:140]}", use_model
+            content = ((r.json().get("message") or {}).get("content") or "").strip()
+            m = re.search(r"\{.*\}", content, re.S)
+            if not m:
+                return None, f"Ollama 回應無法解析: {content[:80]}", use_model
+            return json.loads(m.group(0)), "", use_model
+    except Exception as e:
+        return None, f"無法連線 Ollama ({base}): {e}", use_model
+
+
+def _to_int(v: Any, default: int) -> int:
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def ask_dual_ai_gate(row: Dict[str, Any], ollama_model: str = "qwen3.5:9b", trades: List[Dict[str, Any]] | None = None) -> Tuple[Dict[str, Any] | None, str]:
+    """Dual-AI consensus gate: BOTH Local Ollama and FreeLLMAPI vote in parallel; BUY needs 2/2 approval."""
+    fib = row.get("fibonacci") or {}
+    fib_text = ", ".join(f"{k}:{v}" for k, v in fib.items()) if fib else "無"
+    fxh_text = fetch_feixiaohao_info(str(row.get("symbol", "")))
+    lessons = _summarize_trade_lessons(trades or [])
+    memory_rules = format_ai_memory()
+    prompt = f"""你是嚴格的模擬盤風控審核員。規則引擎剛剛對下列標的提出「買入」，請你決定核准或否決。
+審核原則：
+- 斐波那契買點要有止跌確認（止跌K線、量價止穩、日線上升趨勢）才核准。
+- 日線下降趨勢、出現反轉訊號（長上影線、陰包陽、高檔爆量、123空頭反轉）時要否決。
+- 參考非小號行情與恐慌貪婪指數，極度恐慌時須格外確認止跌不接飛刀。
+- 不確定時寧可否決，保護本金。
+
+標的：{row.get('symbol')}（市場：{row.get('market')}）
+最新價格：{row.get('price')}
+非小號行情與情緒：{fxh_text}
+斐波那契回撤位：{fib_text}
+日線趨勢：{row.get('trend_dir')}
+最近已收線K線：{row.get('candle_text') or '無'}
+價量分析：{row.get('vol_text') or '無'}
+反轉訊號：{row.get('bear_txt') or '無'}
+RSI：{row.get('rsi14')}
+
+【AI 累積進化守則】
+{memory_rules}
+
+【過去交易教訓】
+{lessons}
+
+請只回傳 JSON：{{"approve": true 或 false, "reason": "30字內繁體中文理由"}}"""
+
+    def _vote_ollama():
+        d, e, u = _ollama_chat_json(prompt, ollama_model or "qwen3.5:9b", timeout=30.0)
+        if d is None:
+            return None, e, u
+        ap = d.get("approve")
+        if isinstance(ap, str):
+            ap = ap.strip().lower() in ("true", "yes", "是", "核准")
+        return bool(ap), str(d.get("reason", ""))[:50], f"Ollama:{u}"
+
+    def _vote_freellm():
+        env = load_env()
+        api_key = env.get("FREELLMAPI_KEY", "").strip()
+        if not api_key:
+            return None, "未設金鑰", "FreeLLM"
+        base_url = _detect_base_url(env)
+        m_name = env.get("FREELLMAPI_MODEL", "auto:fast")
+        try:
+            with httpx.Client(timeout=20.0) as client:
+                r = client.post(
+                    f"{base_url}/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={"model": m_name, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
+                )
+                if r.status_code >= 400:
+                    return None, f"HTTP {r.status_code}", f"FreeLLM:{m_name}"
+                txt = r.json()["choices"][0]["message"]["content"].strip()
+                m = re.search(r"\{.*\}", txt, re.S)
+                if not m:
+                    return None, "格式錯誤", f"FreeLLM:{m_name}"
+                d = json.loads(m.group(0))
+                ap = d.get("approve")
+                if isinstance(ap, str):
+                    ap = ap.strip().lower() in ("true", "yes", "是", "核准")
+                return bool(ap), str(d.get("reason", ""))[:50], f"FreeLLM:{m_name}"
+        except Exception as e:
+            return None, str(e)[:40], f"FreeLLM:{m_name}"
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_ol = ex.submit(_vote_ollama)
+        f_fl = ex.submit(_vote_freellm)
+        ol_ap, ol_rs, ol_tag = f_ol.result()
+        fl_ap, fl_rs, fl_tag = f_fl.result()
+
+    if ol_ap is None and fl_ap is None:
+        return None, f"雙AI皆無回應（{ol_rs} / {fl_rs}）"
+    # Require unanimous approval when both respond; if FreeLLM is offline, allow Ollama-only safe fallback
+    if ol_ap is not None and fl_ap is not None:
+        approved = bool(ol_ap and fl_ap)
+        votes = f"2/2同意" if approved else f"{int(ol_ap)+int(fl_ap)}/2未達共識"
+        reason = f"[{votes}] {ol_tag}({'贊成' if ol_ap else '否決'}:{ol_rs})｜{fl_tag}({'贊成' if fl_ap else '否決'}:{fl_rs})"
+        return {"approve": approved, "reason": reason, "model": "雙AI投票"}, ""
+    # Only one responded
+    ap = ol_ap if ol_ap is not None else fl_ap
+    rs = ol_rs if ol_ap is not None else fl_rs
+    tag = ol_tag if ol_ap is not None else fl_tag
+    return {"approve": bool(ap), "reason": f"[單邊投票:{tag}] {rs}", "model": tag}, ""
+
+
+def ask_ollama_gate(row: Dict[str, Any], model: str = "", trades: List[Dict[str, Any]] | None = None) -> Tuple[Dict[str, Any] | None, str]:
+    """Safe FreeLLMAPI-only buy gate (no local GPU/Ollama load to prevent BSOD)."""
+    fib = row.get("fibonacci") or {}
+    fib_text = ", ".join(f"{k}:{v}" for k, v in fib.items()) if fib else "無"
+    fxh_text = fetch_feixiaohao_info(str(row.get("symbol", "")))
+    lessons = _summarize_trade_lessons(trades or [])
+    memory_rules = format_ai_memory()
+    prompt = f"""你是嚴格的模擬盤風控審核員。規則引擎剛剛對下列標的提出「買入」，請你決定核准或否決。
+審核原則：
+- 斐波那契買點要有止跌確認（止跌K線、量價止穩、日線上升趨勢）才核准。
+- 日線下降趨勢、出現反轉訊號（長上影線、陰包陽、高檔爆量、123空頭反轉）時要否決。
+- 參考非小號行情與恐慌貪婪指數，極度恐慌時須格外確認止跌不接飛刀。
+- 不確定時寧可否決，保護本金。
+
+標的：{row.get('symbol')}（市場：{row.get('market')}）
+最新價格：{row.get('price')}
+非小號行情與情緒：{fxh_text}
+斐波那契回撤位：{fib_text}
+日線趨勢：{row.get('trend_dir')}
+最近已收線K線：{row.get('candle_text') or '無'}
+價量分析：{row.get('vol_text') or '無'}
+反轉訊號：{row.get('bear_txt') or '無'}
+RSI：{row.get('rsi14')}
+
+【AI 累積進化守則】
+{memory_rules}
+
+【過去交易教訓】
+{lessons}
+
+請只回傳 JSON：{{"approve": true 或 false, "reason": "30字內繁體中文理由"}}"""
+    d, err, used = freellm_chat_json(prompt, "auto:fast", timeout=20.0)
+    if d is None:
+        return None, err
+    ap = d.get("approve")
+    if isinstance(ap, str):
+        ap = ap.strip().lower() in ("true", "yes", "是", "核准")
+    return {"approve": bool(ap), "reason": str(d.get("reason", ""))[:60], "model": f"FreeLLM:{used}"}, ""
+
+
+def _unused_old_gate(row: Dict[str, Any], model: str = "", trades: List[Dict[str, Any]] | None = None):
+    """Local-AI gate: the rule engine proposes a BUY, the local model approves or vetoes it."""
+    fib = row.get("fibonacci") or {}
+    fib_text = ", ".join(f"{k}:{v}" for k, v in fib.items()) if fib else "無"
+    lessons = _summarize_trade_lessons(trades or [])
+    memory_rules = format_ai_memory()
+    prompt = f"""你是嚴格的模擬盤風控審核員。規則引擎剛剛對下列標的提出「買入」，請你決定核准或否決。
+審核原則：
+- 斐波那契買點要有止跌確認（止跌K線、量價止穩、日線上升趨勢）才核准。
+- 日線下降趨勢、出現反轉訊號（長上影線、陰包陽、高檔爆量、123空頭反轉）時要否決。
+- 位置不佳、停損太遠、或與過去虧損教訓相似時要否決。
+- 不確定時寧可否決，保護本金。
+
+標的：{row.get('symbol')}（市場：{row.get('market')}）
+最新價格：{row.get('price')}
+斐波那契回撤位：{fib_text}
+日線趨勢：{row.get('trend_dir')}
+最近已收線K線：{row.get('candle_text') or '無'}
+價量分析：{row.get('vol_text') or '無'}
+反轉訊號：{row.get('bear_txt') or '無'}
+RSI：{row.get('rsi14')}
+
+【AI 累積進化守則】
+{memory_rules}
+
+【過去交易教訓】
+{lessons}
+
+請只回傳 JSON：{{"approve": true 或 false, "reason": "30字內繁體中文理由"}}"""
+    data, err, used = _ollama_chat_json(prompt, model, timeout=30.0)
+    if data is None:
+        return None, err
+    approve = data.get("approve")
+    if isinstance(approve, str):
+        approve = approve.strip().lower() in ("true", "yes", "是", "核准")
+    return {"approve": bool(approve), "reason": str(data.get("reason", ""))[:80], "model": used}, ""
+
+
+def _summarize_trade_lessons(trades: List[Dict[str, Any]], limit: int = 6) -> str:
+    """Extract wins/losses from recent closed trades so the AI learns from its own history."""
+    closed = [t for t in (trades or []) if t.get("pnl") is not None][:limit]
+    if not closed:
+        return "尚無歷史平倉紀錄（持續累積實戰經驗中）"
+    wins = [t for t in closed if float(t["pnl"]) > 0]
+    losses = [t for t in closed if float(t["pnl"]) <= 0]
+    lines = [f"近 {len(closed)} 筆平倉：勝 {len(wins)} 筆 / 敗 {len(losses)} 筆"]
+    for t in closed[:4]:
+        pnl = float(t["pnl"])
+        tag = "賺" if pnl > 0 else "賠"
+        note = str(t.get("note", ""))[:45]
+        lines.append(f"- {t.get('symbol')} {tag} {pnl:+.2f}：{note}")
+    return "\n".join(lines)
+
+
+def ask_freellmapi_decision(
+    market: str,
+    symbol: str,
+    summary_4h: Dict[str, Any],
+    summary_1d: Dict[str, Any],
+    position: Dict[str, Any] | None,
+    cash: float,
+    news: Dict[str, List[str]],
+    model: str = "auto:fast",
+    trades_history: List[Dict[str, Any]] | None = None,
+    fib_stats_text: str = "",
+    provider: str = "freellmapi",
+    ollama_model: str = "",
+) -> Tuple[Dict[str, Any] | None, str]:
+    """Call local FreeLLMAPI for a pure 4H + 1D Fibonacci decision with news as reference."""
+    env = load_env()
+    api_key = env.get("FREELLMAPI_KEY", "").strip()
+    if provider != "ollama" and not api_key:
+        return None, "未設定 FREELLMAPI_KEY"
+
+    base_url = _detect_base_url(env)
+    use_model = model.strip() or env.get("FREELLMAPI_MODEL", "auto:fast")
+
+    news_text = (
+        f"【鉅亨網財經快訊】{'; '.join(news.get('cnyes', [])[:3]) or '無'}\n"
+        f"【金十數據宏觀快訊】{'; '.join(news.get('jin10', [])[:3]) or '無'}\n"
+        f"【幣圈新聞】{'; '.join(news.get('crypto', [])[:3]) or '無'}\n"
+        f"【標的與社群/X動態】{'; '.join(news.get('symbol_social', [])[:3]) or '無'}"
+    )
+
+    fib_4h = summary_4h.get("fibonacci", {})
+    fib_1d = summary_1d.get("fibonacci", {})
+    ext_4h = summary_4h.get("fibonacci_ext", {})
+    ext_1d = summary_1d.get("fibonacci_ext", {})
+    fib_4h_text = ", ".join(f"{k}:{v}" for k, v in fib_4h.items()) if fib_4h else "無"
+    fib_1d_text = ", ".join(f"{k}:{v}" for k, v in fib_1d.items()) if fib_1d else "無"
+    ext_text = (
+        f"4H擴展({', '.join(f'{k}:{v}' for k, v in ext_4h.items())}) / "
+        f"1D擴展({', '.join(f'{k}:{v}' for k, v in ext_1d.items())})"
+    )
+    down_4h = summary_4h.get("fibonacci_down_ext", {})
+    down_1d = summary_1d.get("fibonacci_down_ext", {})
+    bounce_4h = summary_4h.get("fibonacci_bounce", {})
+    bounce_1d = summary_1d.get("fibonacci_bounce", {})
+    down_text = (
+        f"4H下跌擴展目標({', '.join(f'{k}:{v}' for k, v in down_4h.items())})、"
+        f"4H反彈壓力({', '.join(f'{k}:{v}' for k, v in bounce_4h.items())}) / "
+        f"1D下跌擴展目標({', '.join(f'{k}:{v}' for k, v in down_1d.items())})、"
+        f"1D反彈壓力({', '.join(f'{k}:{v}' for k, v in bounce_1d.items())})"
+    )
+
+    # Detect 4H x 1D Fibonacci Confluence zones (within 1.5% price difference)
+    confluences: List[str] = []
+    for k4, v4 in fib_4h.items():
+        if k4 in ("0", "1"):
+            continue
+        for k1, v1 in fib_1d.items():
+            if k1 in ("0", "1"):
+                continue
+            if v1 and abs(v4 - v1) / v1 <= 0.015:
+                avg_z = round((v4 + v1) / 2, 4)
+                confluences.append(f"4H({k4})與1D({k1})共振≈{avg_z}")
+    conf_text = "、".join(confluences[:4]) if confluences else "目前無明顯 4H/1D 重疊共振區"
+
+    cur_price = float(summary_4h.get("price") or summary_1d.get("price") or 0)
+    if position and position.get("qty", 0) > 0 and position.get("avg_price", 0) > 0:
+        upnl_pct = (cur_price - position["avg_price"]) / position["avg_price"] * 100
+        pos_text = f"目前持有 {position['qty']:.6f}，均價 {position['avg_price']:.4f}，目前浮動損益 {upnl_pct:+.2f}%"
+    else:
+        pos_text = "目前空手（無持倉）"
+
+    lessons_text = _summarize_trade_lessons(trades_history or [])
+    memory_rules = format_ai_memory()
+    fxh_text = fetch_feixiaohao_info(symbol)
+
+    prompt = f"""你是一位融會貫通「4H/日線斐波那契波段」、「以損定倉（1R=2%風險）」、「ICT 價格結構」與「鏈上成本反轉確認」的專業操盤手，正在操作「模擬盤」資金。
+
+【核心交易紀律（務必嚴格遵守）】
+1. **只用 4 小時（4H）與日線（1D）級別斐波那契（0, 0.236, 0.382, 0.5, 0.618, 0.786, 1）與多時區共振（Confluence）** 作為主要進出場與持倉依據。
+   - **共振優先**：當價格回踩「4H 與 1D 斐波那契重疊共振區」且出現止跌反應，才是最高勝率買點。
+   - **嚴禁高檔追高**：價格位於 Fib 0 ~ 0.236 或剛創新高時，嚴禁追買，避免創新高後閃崩套牢。
+2. **多時間框架與進場確認（自然交易法＋裸 K＋價量）**：
+   - **先日線定主趨勢，再用 4H 找進場**。日線為下降趨勢時不抄底；唯一例外是價格已跌到「下跌擴展目標（1.13～1.414）」附近，且同時出現止跌 K 線與量能轉變。
+   - **進場 = 斐波位 + 裸 K 收線確認 + 價量配合**。碰到 0.5～0.618 不等於買入，要看最近一根已收線 K 線與量能：
+     止跌訊號＝長下影線、陽包陰、價跌量縮（賣壓減輕）、多頭回檔量縮、低檔爆量止跌。
+   - **反轉訊號一律不開新多單、持倉遇到先落袋**：長上影線、陰包陽、高檔爆量長黑／長上影、價漲量縮背離、價跌量增、「123 空頭反轉成立」（高點降低後收盤跌破回檔低點）。
+   - **0.5 是趨勢的一半**，守住代表延續；**0.786 是最後防線**，有效跌破＝結構失效。停損放 0.786 **下方**（防假跌破誘空）。
+   - 壓力轉支撐（支阻互換）是好的承接位；突破新高後常見下殺 5～6%，不追高；趨勢未破的回檔是上車機會，位置好（停損約 2%、盈虧比近 2）不要慫。
+   - **斐波那契可反向使用**：下降趨勢時，用「反彈壓力位」判斷反彈到哪會遇壓、用「下跌擴展目標」判斷跌幅可能到哪。
+   - 低估值／便宜不等於見底，若持續創低或賣壓未減弱，一律觀望（hold）。
+3. **以損定倉、移動保本損與擴展止盈（1R ＋ 波段滾倉紀律）**：
+   - 每次買入必須給出明確的 `stop_loss_price`（設在交易假設失效處，例如跌破 Fib 0.786 下方），系統會自動用「總資金 2% ÷ 止損距離%」計算最安全倉位。
+   - **絕不虧損攤平**；當持倉浮盈明顯（突破 Fib 0.236 或獲利 > 3%）時，將停損上移至「進場均價（保本損）」保護本金，讓波段利潤往 **斐波那契擴展目標 `1.13` / `1.272` / `1.414` / `1.618`** 延伸。
+4. **新聞與財經資訊作為輔助參考**：先評估新聞可信度（0~100%），過濾假新聞與黑天鵝利空。
+
+標的：{symbol}（市場：{market}）
+最新價格：{cur_price}
+非小號行情與全網情緒：{fxh_text}
+4 小時級別（4H）斐波那契：{fib_4h_text}
+日線級別（1D）斐波那契：{fib_1d_text}
+斐波那契上方擴展目標（1.13 / 1.272 / 1.414 / 1.618）：{ext_text}
+下降趨勢反向參考：{down_text}
+4H × 1D 斐波那契共振區：{conf_text}
+大級別趨勢：日線＝{(summary_1d.get('trend') or {}).get('text', '未知')}；4H＝{(summary_4h.get('trend') or {}).get('text', '未知')}
+最近一根已收線 K 線：4H＝{(summary_4h.get('candle') or {}).get('text', '無')}；日線＝{(summary_1d.get('candle') or {}).get('text', '無')}
+價量分析：4H＝{(summary_4h.get('volume_price') or {}).get('text', '無')}；日線＝{(summary_1d.get('volume_price') or {}).get('text', '無')}
+123 反轉結構：4H＝{(summary_4h.get('reversal_123') or {}).get('text', '無')}；日線＝{(summary_1d.get('reversal_123') or {}).get('text', '無')}
+本標的歷史斐波那契自動統計：{fib_stats_text or '無'}
+模擬帳戶：可用現金 {cash:.2f}，{pos_text}
+
+【AI 自我複盤記憶（務必從過去盈虧記取教訓，不重蹈覆轍）】
+{lessons_text}
+
+【AI 累積進化守則】
+{memory_rules}
+
+【財經與新聞參考】
+{news_text}
+
+請嚴格只回傳以下 JSON 格式（不要加其他文字或 markdown 標記）：
+{{"action": "buy 或 sell 或 hold", "confidence": 0到100的整數, "credibility_score": 0到100的整數, "stop_loss_price": 建議停損價格數字或null, "take_profit_price": 建議止盈價格數字或null, "credibility_note": "簡評新聞真假與參考價值(繁體中文，35字內)", "news_summary": "一句話總結鉅亨網/金十/幣圈重點(繁體中文)", "reason": "基於4H/日線斐波那契與K線/結構反應的決策理由(繁體中文，65字內)"}}"""
+
+    if provider == "dual_vote":
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_ol = ex.submit(
+                ask_freellmapi_decision,
+                market, symbol, summary_4h, summary_1d, position, cash, news,
+                model, trades_history, fib_stats_text, "ollama", ollama_model or "qwen3.5:9b",
+            )
+            f_fl = ex.submit(
+                ask_freellmapi_decision,
+                market, symbol, summary_4h, summary_1d, position, cash, news,
+                model or "auto:fast", trades_history, fib_stats_text, "freellmapi", "",
+            )
+            ol_res, ol_err = f_ol.result()
+            fl_res, fl_err = f_fl.result()
+
+        if not ol_res and not fl_res:
+            return None, f"雙AI投票失敗（Ollama:{ol_err} / FreeLLM:{fl_err}）"
+        if ol_res and fl_res:
+            ol_act, fl_act = ol_res["action"], fl_res["action"]
+            if ol_act == fl_act:
+                final_act = ol_act
+                vote_tag = f"雙AI共識2/2→{final_act}"
+            elif "sell" in (ol_act, fl_act) and position and position.get("qty", 0) > 0:
+                final_act = "sell"
+                vote_tag = f"雙AI風控出場(Ollama:{ol_act}/FreeLLM:{fl_act})"
+            else:
+                final_act = "hold"
+                vote_tag = f"雙AI分歧觀望(Ollama:{ol_act}/FreeLLM:{fl_act})"
+            return {
+                "action": final_act,
+                "confidence": int((ol_res["confidence"] + fl_res["confidence"]) / 2),
+                "credibility_score": int((ol_res["credibility_score"] + fl_res["credibility_score"]) / 2),
+                "stop_loss_price": ol_res.get("stop_loss_price") or fl_res.get("stop_loss_price"),
+                "take_profit_price": ol_res.get("take_profit_price") or fl_res.get("take_profit_price"),
+                "credibility_note": ol_res.get("credibility_note") or fl_res.get("credibility_note", ""),
+                "news_summary": f"{fxh_text}｜{ol_res.get('news_summary') or fl_res.get('news_summary', '')}",
+                "reason": f"[{vote_tag}] Ollama:{ol_res['reason'][:35]}｜FreeLLM:{fl_res['reason'][:35]}",
+                "model": "雙AI投票(Ollama+FreeLLM)",
+            }, ""
+        one = ol_res or fl_res
+        one["reason"] = f"[單邊回應] {one['reason']}"
+        return one, ""
+
+    if provider == "ollama":
+        data, err, used = _ollama_chat_json(prompt, ollama_model, timeout=120.0)
+        if data is None:
+            return None, err
+        act = str(data.get("action", "hold")).lower().strip()
+        if act not in ("buy", "sell", "hold"):
+            act = "hold"
+        return {
+            "action": act,
+            "confidence": _to_int(data.get("confidence"), 50),
+            "credibility_score": _to_int(data.get("credibility_score"), 70),
+            "stop_loss_price": data.get("stop_loss_price"),
+            "take_profit_price": data.get("take_profit_price"),
+            "credibility_note": str(data.get("credibility_note", "")),
+            "news_summary": str(data.get("news_summary", "")),
+            "reason": str(data.get("reason", "")),
+            "model": f"Ollama:{used}",
+        }, ""
+
+    try:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        with httpx.Client(timeout=25.0) as client:
+            r = client.post(
+                f"{base_url}/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": use_model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.2,
+                },
+            )
+            # If 404 (e.g., model not found), query /v1/models and retry with first available model
+            if r.status_code == 404:
+                mr = client.get(f"{base_url}/v1/models", headers=headers)
+                if mr.status_code == 200:
+                    mdata = mr.json().get("data", [])
+                    if mdata and isinstance(mdata, list):
+                        fallback_model = mdata[0].get("id")
+                        if fallback_model and fallback_model != use_model:
+                            use_model = fallback_model
+                            r = client.post(
+                                f"{base_url}/v1/chat/completions",
+                                headers=headers,
+                                json={
+                                    "model": use_model,
+                                    "messages": [{"role": "user", "content": prompt}],
+                                    "temperature": 0.2,
+                                },
+                            )
+            if r.status_code >= 400:
+                return None, f"FreeLLMAPI ({base_url}, model={use_model}) HTTP {r.status_code}: {r.text[:160]}"
+            data = r.json()
+            content = data["choices"][0]["message"]["content"].strip()
+            # Extract JSON object if wrapped in markdown
+            m = re.search(r"\{.*\}", content, re.S)
+            if not m:
+                return None, f"模型回應格式無法解析: {content[:80]}"
+            parsed = json.loads(m.group(0))
+            act = str(parsed.get("action", "hold")).lower().strip()
+            if act not in ("buy", "sell", "hold"):
+                act = "hold"
+            return {
+                "action": act,
+                "confidence": int(parsed.get("confidence", 50)),
+                "credibility_score": int(parsed.get("credibility_score", 70)),
+                "stop_loss_price": parsed.get("stop_loss_price"),
+                "take_profit_price": parsed.get("take_profit_price"),
+                "credibility_note": str(parsed.get("credibility_note", "")),
+                "news_summary": str(parsed.get("news_summary", "")),
+                "reason": str(parsed.get("reason", "")),
+                "model": use_model,
+            }, ""
+    except Exception as e:
+        return None, f"無法連線 FreeLLMAPI ({base_url}): {e}"

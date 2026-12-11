@@ -391,7 +391,9 @@ def _build_scan_watchlist():
     import httpx
     crypto_list = []
     try:
-        r = httpx.get("https://api.binance.com/api/v3/ticker/24hr", timeout=6.0)
+        r = httpx.get("https://data-api.binance.vision/api/v3/ticker/24hr", timeout=6.0)
+        if r.status_code != 200:
+            r = httpx.get("https://api.binance.com/api/v3/ticker/24hr", timeout=6.0)
         if r.status_code == 200:
             bad_tokens = (
                 "UPUSDT", "DOWNUSDT", "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "BUSDUSDT",

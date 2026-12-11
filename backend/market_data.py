@@ -127,22 +127,34 @@ POPULAR_CRYPTO = [
 ]
 
 
+def _binance_get(path: str, params: Optional[Dict[str, Any]] = None, timeout: float = 8.0):
+    """Try Binance public data mirror first (works on US cloud hosts like Render), fallback to api.binance.com."""
+    last_err = None
+    with httpx.Client(timeout=timeout) as client:
+        for base in ("https://data-api.binance.vision", "https://api.binance.com"):
+            try:
+                r = client.get(f"{base}{path}", params=params)
+                if r.status_code == 200:
+                    return r.json()
+                last_err = ValueError(f"HTTP {r.status_code}")
+            except Exception as e:
+                last_err = e
+    raise last_err or ValueError("Binance API unavailable")
+
+
 def get_crypto_symbols(query: str = "") -> List[Dict[str, str]]:
     now = time.time()
     if not _CRYPTO_SYMBOLS_CACHE["symbols"] or now - _CRYPTO_SYMBOLS_CACHE["ts"] > 3600:
         try:
-            with httpx.Client(timeout=8.0) as client:
-                r = client.get("https://api.binance.com/api/v3/exchangeInfo")
-                r.raise_for_status()
-                data = r.json()
-                syms = [
-                    {"symbol": s["symbol"], "name": f"{s['baseAsset']}/{s['quoteAsset']}"}
-                    for s in data.get("symbols", [])
-                    if s.get("status") == "TRADING" and s.get("quoteAsset") == "USDT"
-                ]
-                if syms:
-                    _CRYPTO_SYMBOLS_CACHE["symbols"] = syms
-                    _CRYPTO_SYMBOLS_CACHE["ts"] = now
+            data = _binance_get("/api/v3/exchangeInfo", timeout=8.0)
+            syms = [
+                {"symbol": s["symbol"], "name": f"{s['baseAsset']}/{s['quoteAsset']}"}
+                for s in data.get("symbols", [])
+                if s.get("status") == "TRADING" and s.get("quoteAsset") == "USDT"
+            ]
+            if syms:
+                _CRYPTO_SYMBOLS_CACHE["symbols"] = syms
+                _CRYPTO_SYMBOLS_CACHE["ts"] = now
         except Exception:
             if not _CRYPTO_SYMBOLS_CACHE["symbols"]:
                 _CRYPTO_SYMBOLS_CACHE["symbols"] = POPULAR_CRYPTO
@@ -201,12 +213,8 @@ def _fetch_binance_ohlcv(symbol: str, interval: str, limit: int = 300) -> pd.Dat
     iv_map = {"5m": "5m", "15m": "15m", "30m": "30m", "45m": "15m", "1h": "1h", "4h": "4h", "1d": "1d", "1wk": "1w"}
     b_iv = iv_map.get(interval, "1h")
     fetch_limit = min(limit * 3, 1000) if interval == "45m" else min(limit, 1000)
-    url = "https://api.binance.com/api/v3/klines"
     params = {"symbol": symbol, "interval": b_iv, "limit": fetch_limit}
-    with httpx.Client(timeout=10.0) as client:
-        r = client.get(url, params=params)
-        r.raise_for_status()
-        rows = r.json()
+    rows = _binance_get("/api/v3/klines", params=params, timeout=10.0)
     if not rows:
         raise ValueError(f"找不到加密貨幣數據: {symbol}")
     df = pd.DataFrame(

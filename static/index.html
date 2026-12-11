@@ -91,8 +91,8 @@
         <button class="tab-btn active" data-market="crypto">加密貨幣 (全幣種)</button>
         <button class="tab-btn" data-market="us">美股 (全市場)</button>
       </div>
-      <input id="symbol-input" list="symbol-list" value="BTCUSDT" placeholder="輸入代碼 (如 BTCUSDT, NVDA, TSLA)" style="width: 210px;" />
-      <datalist id="symbol-list"></datalist>
+      <select id="symbol-select" style="width: 190px; font-weight: 600;"></select>
+      <input id="symbol-input" value="BTCUSDT" placeholder="或手動輸入代碼 (如 SOLUSDT, NVDA)" style="width: 165px;" />
       <select id="interval-select">
         <option value="5m">5 分</option>
         <option value="15m">15 分</option>
@@ -440,9 +440,13 @@
     async function loadSymbolList(market) {
       const res = await fetch(`/api/symbols?market=${market}`);
       const data = await res.json();
-      const dl = document.getElementById("symbol-list");
-      dl.innerHTML = data.symbols.map(s => `<option value="${s.symbol}">${s.name}</option>`).join("");
-      document.getElementById("symbol-input").placeholder = `共 ${data.symbols.length} 檔，可搜尋或直接輸入代碼`;
+      const sel = document.getElementById("symbol-select");
+      const cur = document.getElementById("symbol-input").value.trim().toUpperCase();
+      sel.innerHTML = (data.symbols || []).map(s => `<option value="${s.symbol}">${s.symbol} - ${s.name}</option>`).join("");
+      if (cur && Array.from(sel.options).some(o => o.value === cur)) {
+        sel.value = cur;
+      }
+      document.getElementById("symbol-input").placeholder = `共 ${(data.symbols || []).length} 檔，可手動輸入代碼`;
     }
 
     function renderTradingViewWidget(tvSym) {
@@ -477,6 +481,8 @@
         currentSymbol = data.symbol;
         currentTvSymbol = data.tv_symbol;
         document.getElementById("symbol-input").value = currentSymbol;
+        const sel = document.getElementById("symbol-select");
+        if (sel && Array.from(sel.options).some(o => o.value === currentSymbol)) sel.value = currentSymbol;
         document.getElementById("chart-title").textContent = `${currentSymbol} (${interval})`;
         document.getElementById("status-text").textContent = `更新於 ${new Date().toLocaleTimeString("zh-TW")}`;
 
@@ -659,6 +665,13 @@
       });
     });
 
+    document.getElementById("symbol-select").addEventListener("change", (e) => {
+      document.getElementById("symbol-input").value = e.target.value;
+      loadOHLCV();
+    });
+    document.getElementById("symbol-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") loadOHLCV();
+    });
     document.getElementById("load-btn").addEventListener("click", loadOHLCV);
     document.getElementById("interval-select").addEventListener("change", (e) => {
       document.querySelectorAll(".tf-btn").forEach(b => b.classList.toggle("active", b.dataset.tf === e.target.value));

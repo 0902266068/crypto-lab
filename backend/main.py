@@ -236,13 +236,21 @@ def api_ai_step(req: AIStepRequest):
 
         # Emergency flash-crash circuit breaker only (-15%)
         hard_triggered = False
+        pos_side = (pos or {}).get("side", "long")
         if pos and pos["qty"] > 0:
             avg_p = float(pos["avg_price"])
-            pnl_pct = ((price - avg_p) / avg_p * 100) if avg_p > 0 else 0.0
-            if pnl_pct <= -15.0:
-                action = "sell"
-                reasons.append(f"觸發極端閃崩保護 ({pnl_pct:.2f}% <= -15%)")
-                hard_triggered = True
+            if pos_side == "short":
+                pnl_pct = ((avg_p - price) / avg_p * 100) if avg_p > 0 else 0.0
+                if pnl_pct <= -15.0:
+                    action = "cover"
+                    reasons.append(f"觸發空單極端軋空保護 ({pnl_pct:.2f}% <= -15%)")
+                    hard_triggered = True
+            else:
+                pnl_pct = ((price - avg_p) / avg_p * 100) if avg_p > 0 else 0.0
+                if pnl_pct <= -15.0:
+                    action = "sell"
+                    reasons.append(f"觸發極端閃崩保護 ({pnl_pct:.2f}% <= -15%)")
+                    hard_triggered = True
 
         # Fetch news (reference) + call FreeLLMAPI for 4H/1D Fibonacci decision
         news = fetch_market_news(req.market, norm_sym) if req.use_llm else {}
@@ -312,20 +320,29 @@ def api_ai_step(req: AIStepRequest):
                         if sl_val is None or sl_val >= fib4_786:
                             ai_sl_price = round(fib4_786 * 0.995, 6)
                             reasons.append(f"（停損校正至4H Fib 0.786下方 {ai_sl_price}）")
-                # Take profit / exit on reversal evidence while holding
-                if action == "hold" and pos and pos["qty"] > 0:
+                # Anti-conflict guard: don't let single-asset AI prematurely close a freshly opened scanner trade on tiny noise
+                if action == "sell" and pos and pos.get("qty", 0) > 0 and pos_side == "long":
                     avg_px = float(pos["avg_price"])
+                    cur_pnl_pct = ((price - avg_px) / avg_px * 100) if avg_px > 0 else 0.0
+                    age_sec = int(time.time()) - int(pos.get("opened_at") or 0)
+                    if age_sec < 900 and -2.5 < cur_pnl_pct < 1.2:
+                        action = "hold"
+                        reasons.append(f"（持倉剛建立未滿15分且損益{cur_pnl_pct:+.2f}%在緩衝區，避免洗盤虧手續費）")
+                # Take profit / exit on reversal evidence while holding (require >= 1.2% net profit above fees)
+                if action == "hold" and pos and pos["qty"] > 0 and pos_side == "long":
+                    avg_px = float(pos["avg_price"])
+                    cur_pnl_pct = ((price - avg_px) / avg_px * 100) if avg_px > 0 else 0.0
                     fib4_500 = (summary_4h.get("fibonacci") or {}).get("0.5")
                     bear_rev, bear_txt = _bearish_reversal(summary_4h)
-                    if price > avg_px and bear_rev and fib4_500 and price >= fib4_500:
+                    if cur_pnl_pct >= 1.2 and bear_rev and fib4_500 and price >= fib4_500:
                         action = "sell"
-                        reasons.append(f"（持倉獲利且4H出現反轉訊號：{bear_txt}，先行落袋）")
-                if action == "buy" and state["cash"] < req.order_amount:
+                        reasons.append(f"（持倉淨賺{cur_pnl_pct:+.2f}%且4H出現反轉訊號：{bear_txt}，先行落袋）")
+                if action == "buy" and (state["cash"] < req.order_amount or (pos and pos.get("qty", 0) > 0 and pos_side == "short")):
                     action = "hold"
-                    reasons.append("（模擬現金不足，改為觀望）")
-                elif action == "sell" and (not pos or pos["qty"] <= 0):
+                    reasons.append("（現金不足或持有反向空單，改為觀望）")
+                elif action == "sell" and (not pos or pos["qty"] <= 0 or pos_side != "long"):
                     action = "hold"
-                    reasons.append("（目前無持倉，改為觀望）")
+                    reasons.append("（目前無多單持倉，改為觀望）")
 
         # When LLM is enabled but timed out / failed: SAFE HOLD (never blindly buy on fallback)
         if not hard_triggered and not llm_used:
@@ -356,7 +373,7 @@ def api_ai_step(req: AIStepRequest):
                 note=f"[AI自動買入] {reason_text}",
             )
             executed = True
-        elif req.auto_execute and action == "sell" and pos:
+        elif req.auto_execute and action == "sell" and pos and pos_side == "long":
             sell_value = pos["qty"] * price
             state = execute_paper_trade(
                 market=req.market,
@@ -364,10 +381,32 @@ def api_ai_step(req: AIStepRequest):
                 side="sell",
                 price=price,
                 amount=sell_value,
-                note=f"[AI自動賣出] {reason_text}",
+                note=f"[AI自動平多] {reason_text}",
             )
             executed = True
-            reflect_and_learn_async(state.get("trades", []), AUTO_CFG.get("ollama_model") or "qwen3.5:9b")
+            reflect_and_learn_async(
+                state.get("trades", []),
+                AUTO_CFG.get("ollama_model") or "qwen3.5:9b",
+                LIVE_NEWS_STATE.get("headlines"),
+                LIVE_NEWS_STATE.get("fxh", ""),
+            )
+        elif req.auto_execute and action == "cover" and pos and pos_side == "short":
+            cover_value = pos["qty"] * price
+            state = execute_paper_trade(
+                market=req.market,
+                symbol=norm_sym,
+                side="cover",
+                price=price,
+                amount=cover_value,
+                note=f"[AI自動平空] {reason_text}",
+            )
+            executed = True
+            reflect_and_learn_async(
+                state.get("trades", []),
+                AUTO_CFG.get("ollama_model") or "qwen3.5:9b",
+                LIVE_NEWS_STATE.get("headlines"),
+                LIVE_NEWS_STATE.get("fxh", ""),
+            )
 
         return {
             "symbol": norm_sym,
@@ -387,7 +426,7 @@ def api_ai_step(req: AIStepRequest):
 
 
 def _build_scan_watchlist():
-    """Dynamically load Top 50 Binance USDT coins by 24h volume + Top 25 US stocks/ETFs (TW removed)."""
+    """Dynamically load Top 25 liquid non-stablecoin Binance USDT pairs + Top 25 US stocks/ETFs."""
     import httpx
     crypto_list = []
     try:
@@ -398,15 +437,28 @@ def _build_scan_watchlist():
             bad_tokens = (
                 "UPUSDT", "DOWNUSDT", "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "BUSDUSDT",
                 "USDPUSDT", "EURUSDT", "BFUSDUSDT", "USDEUSDT", "USD1USDT", "XUSDUSDT",
-                "AEURUSDT", "EURIUSDT", "DAI", "RLUSD",
+                "AEURUSDT", "EURIUSDT", "DAI", "RLUSD", "UUSDT", "PAXGUSDT", "WBTCUSDT",
+                "BETHUSDT", "WBETHUSDT", "STETHUSDT", "USDSUSDT", "PYUSDUSDT", "GUSDUSDT",
             )
-            usdt_pairs = [
-                x for x in r.json()
-                if str(x.get("symbol", "")).endswith("USDT")
-                and not any(bad in str(x.get("symbol", "")) for bad in bad_tokens)
-            ]
+            usdt_pairs = []
+            for x in r.json():
+                sym = str(x.get("symbol", ""))
+                if not sym.endswith("USDT"):
+                    continue
+                if sym in ("UUSDT",) or any(bad in sym for bad in bad_tokens):
+                    continue
+                try:
+                    hi = float(x.get("highPrice") or 0)
+                    lo = float(x.get("lowPrice") or 0)
+                    qv = float(x.get("quoteVolume") or 0)
+                except (TypeError, ValueError):
+                    continue
+                # Auto-reject any stablecoin or dead pair with < 1.5% 24h range or < $5M volume
+                if lo <= 0 or (hi - lo) / lo < 0.015 or qv < 5_000_000:
+                    continue
+                usdt_pairs.append(x)
             usdt_pairs.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)
-            for item in usdt_pairs[:50]:
+            for item in usdt_pairs[:25]:
                 sym = item["symbol"]
                 crypto_list.append(("crypto", sym, sym.replace("USDT", "")))
     except Exception:
@@ -491,6 +543,11 @@ def _scan_one(item):
         bear_rev, bear_txt = _bearish_reversal(s)
         candle = s.get("candle") or {}
         vp = s.get("volume_price") or {}
+        r123 = s.get("reversal_123") or {}
+        win60 = df.tail(60)
+        lo60 = float(win60["low"].min()) if not win60.empty else 0.0
+        hi60 = float(win60["high"].max()) if not win60.empty else 0.0
+        range_pct = ((hi60 - lo60) / lo60 * 100.0) if lo60 > 0 else 0.0
         return {
             "market": market,
             "symbol": norm_sym,
@@ -500,6 +557,8 @@ def _scan_one(item):
             "rsi14": s["rsi14"],
             "bias": s["bias"],
             "fibonacci": s.get("fibonacci", {}),
+            "fibonacci_bounce": s.get("fibonacci_bounce", {}),
+            "fibonacci_down_ext": s.get("fibonacci_down_ext", {}),
             "trend_dir": trend_dir,
             "bear_rev": bear_rev,
             "bear_txt": bear_txt,
@@ -507,7 +566,10 @@ def _scan_one(item):
             "candle_text": candle.get("text", ""),
             "vol_bias": vp.get("bias", "neutral"),
             "vol_text": vp.get("text", ""),
-            "r123_bear": bool((s.get("reversal_123") or {}).get("bearish")),
+            "r123_bear": bool(r123.get("bearish")),
+            "r123_bull": bool(r123.get("bullish")),
+            "range_pct": round(range_pct, 2),
+            "is_stable_or_flat": range_pct < 2.0,
             "near_down_target": _near_down_target(s, float(s["price"])),
             "error": None,
         }
@@ -545,95 +607,178 @@ def _apply_scan(req: ScanAllRequest, rows):
         fib = r.get("fibonacci") or {}
         fib_236 = fib.get("0.236")
         fib_500 = fib.get("0.5")
-        fib_618 = fib.get("0.618")
         fib_786 = fib.get("0.786")
+        fb = r.get("fibonacci_bounce") or {}
+        fb_236 = fb.get("0.236")
+        fb_500 = fb.get("0.5")
+        fb_786 = fb.get("0.786")
         trend_dir = r.get("trend_dir", "range")
 
         pos = state["positions"].get(sym)
+        pos_side = (pos or {}).get("side", "long")
         action = "hold"
         reason = "斐波區間觀望"
-        buy_stop = None
+        stop_px = None
 
-        if pos and pos["qty"] > 0:
+        if pos and pos["qty"] > 0 and pos_side == "long":
             avg_p = float(pos["avg_price"])
             pnl_pct = ((price - avg_p) / avg_p * 100) if avg_p > 0 else 0.0
             if fib_236 and price >= fib_236:
-                action, reason = "sell", f"觸及Fib 0.236止盈({pnl_pct:+.1f}%)"
-            elif fib_786 and price < fib_786 * 0.995:
-                action, reason = "sell", f"有效跌破Fib 0.786停損({pnl_pct:+.1f}%)"
+                action, reason = "sell", f"多單觸及Fib 0.236止盈({pnl_pct:+.1f}%)"
+            elif (fib_786 and price < fib_786 * 0.995) or pnl_pct <= -4.5:
+                action, reason = "sell", f"多單跌破Fib 0.786/風控停損({pnl_pct:+.1f}%)"
             elif r.get("r123_bear") and fib_500 and price < fib_500:
-                action, reason = "sell", f"123空頭反轉成立，結構轉弱出場({pnl_pct:+.1f}%)"
-            elif pnl_pct > 0 and r.get("bear_rev") and fib_500 and price >= fib_500:
-                action, reason = "sell", f"獲利單遇反轉訊號({r.get('bear_txt')})落袋({pnl_pct:+.1f}%)"
+                action, reason = "sell", f"多單遇123空頭反轉出場({pnl_pct:+.1f}%)"
+            elif pnl_pct >= 1.2 and r.get("bear_rev") and fib_500 and price >= fib_500:
+                action, reason = "sell", f"多單淨賺遇反轉訊號({r.get('bear_txt')})落袋({pnl_pct:+.1f}%)"
             else:
-                reason = f"波段持倉中({pnl_pct:+.1f}%)"
+                reason = f"多單持倉中({pnl_pct:+.1f}%)"
+        elif pos and pos["qty"] > 0 and pos_side == "short":
+            avg_p = float(pos["avg_price"])
+            pnl_pct = ((avg_p - price) / avg_p * 100) if avg_p > 0 else 0.0
+            has_bull_rev = (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish")
+            if (fb_236 and price <= fb_236) or pnl_pct >= 4.0:
+                action, reason = "cover", f"空單觸及下檔目標止盈({pnl_pct:+.1f}%)"
+            elif (fb_786 and price > fb_786 * 1.005) or pnl_pct <= -3.5:
+                action, reason = "cover", f"空單突破反彈Fib 0.786/風控停損({pnl_pct:+.1f}%)"
+            elif r.get("r123_bull") and fb_500 and price > fb_500:
+                action, reason = "cover", f"空單遇123多頭反轉出場({pnl_pct:+.1f}%)"
+            elif pnl_pct >= 1.2 and has_bull_rev and fb_500 and price <= fb_500:
+                action, reason = "cover", f"空單淨賺遇止跌訊號落袋({pnl_pct:+.1f}%)"
+            else:
+                reason = f"空單持倉中({pnl_pct:+.1f}%)"
         else:
-            in_zone = fib_500 and fib_786 and fib_786 <= price <= fib_500
-            last_t = next((t for t in state.get("trades", []) if t.get("symbol") == sym), None)
-            recently_traded = bool(last_t and (int(time.time()) - int(last_t.get("time", 0))) < 300)
-            if in_zone and recently_traded:
-                reason = "剛交易過，5分鐘冷卻中（防止反覆洗盤）"
-            elif in_zone and state["cash"] >= min(req.order_amount, 200.0):
-                has_bull_confirm = (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish")
-                if r.get("bear_rev"):
-                    reason = f"回踩Fib支撐但有反轉訊號({r.get('bear_txt')})，等收線"
-                elif trend_dir == "down" and not r.get("near_down_target") and not has_bull_confirm:
-                    reason = "日線下降趨勢且無止跌K線/量價確認，不抄底"
-                elif has_bull_confirm or trend_dir == "up":
-                    confirm = []
-                    if r.get("candle_bias") == "bullish":
-                        confirm.append(f"止跌K線({r.get('candle_text')})")
-                    if r.get("vol_bias") == "bullish":
-                        confirm.append(f"量價止穩({r.get('vol_text')})")
-                    if trend_dir == "up":
-                        confirm.append("日線上升趨勢")
-                    elif trend_dir == "down":
-                        confirm.append("輕倉反彈試單(1%風險)")
-                    action = "buy"
-                    buy_stop = fib_786 * 0.995
-                    reason = "回踩Fib 0.5~0.786 + " + "＋".join(confirm)
-                else:
-                    reason = "回踩Fib支撐但無K線/量價止跌確認，觀望"
+            if r.get("is_stable_or_flat"):
+                reason = f"振幅過低({r.get('range_pct', 0)}%)，自動排除穩定幣/無波動標的"
+            else:
+                last_t = next((t for t in state.get("trades", []) if t.get("symbol") == sym), None)
+                recently_traded = bool(last_t and (int(time.time()) - int(last_t.get("time", 0))) < 300)
+                in_long_zone = bool(fib_500 and fib_786 and fib_786 <= price <= fib_500)
+                in_short_zone = bool(fb_500 and fb_786 and fb_500 <= price <= fb_786)
 
-        # Local-AI gate: only BUY proposals wait for the local model; exits are never delayed.
-        if action == "buy" and req.ai_gate and req.auto_execute:
-            gate, gate_err = ask_ollama_gate(r, req.ollama_model, state.get("trades", []))
+                if recently_traded and (in_long_zone or in_short_zone):
+                    reason = "剛交易過，5分鐘冷卻中（防止反覆洗盤）"
+                elif state["cash"] >= min(req.order_amount, 200.0):
+                    has_bull_confirm = (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish")
+                    has_bear_confirm = bool(
+                        r.get("bear_rev")
+                        or r.get("candle_bias") == "bearish"
+                        or r.get("vol_bias") == "bearish"
+                        or ((r.get("rsi14") or 50) >= 52 and r.get("candle_bias") != "bullish")
+                    )
+                    # Option A: Strict Trend-Following Long & Short
+                    if (trend_dir == "up" or r.get("r123_bull")) and in_long_zone:
+                        if r.get("bear_rev"):
+                            reason = f"多頭回踩Fib但出現看跌訊號({r.get('bear_txt')})，等收線"
+                        elif has_bull_confirm or trend_dir == "up":
+                            confirm = []
+                            if trend_dir == "up":
+                                confirm.append("日線上升趨勢")
+                            if r.get("r123_bull"):
+                                confirm.append("123多頭反轉")
+                            if r.get("candle_bias") == "bullish":
+                                confirm.append(f"止跌K線({r.get('candle_text')})")
+                            if r.get("vol_bias") == "bullish":
+                                confirm.append(f"量價止穩({r.get('vol_text')})")
+                            action = "buy"
+                            stop_px = fib_786 * 0.995
+                            reason = "順勢做多：回踩Fib 0.5~0.786 + " + "＋".join(confirm)
+                        else:
+                            reason = "回踩Fib支撐但無K線/量價止跌確認，觀望"
+                    elif trend_dir == "down" and in_short_zone:
+                        if r.get("candle_bias") == "bullish":
+                            reason = "日線下跌但4H出現強勢陽線，暫不急空"
+                        elif has_bear_confirm:
+                            confirm = ["日線下降趨勢"]
+                            if r.get("bear_rev"):
+                                confirm.append(f"見頂反轉({r.get('bear_txt')})")
+                            elif r.get("candle_bias") == "bearish":
+                                confirm.append(f"受阻K線({r.get('candle_text')})")
+                            if r.get("vol_bias") == "bearish":
+                                confirm.append(f"量價偏空({r.get('vol_text')})")
+                            action = "short"
+                            stop_px = fb_786 * 1.005
+                            reason = "順勢做空：反彈Fib 0.5~0.786壓力 + " + "＋".join(confirm)
+                        else:
+                            reason = "日線下降趨勢反彈壓力區，等受阻確認"
+                    elif trend_dir == "down" and in_long_zone:
+                        reason = "日線下降趨勢嚴禁逆勢抄底（改等反彈0.5~0.786做空）"
+
+        # AI risk gate: BUY & SHORT entries wait for AI approval; exits (sell/cover) are never delayed.
+        if action in ("buy", "short") and req.ai_gate and req.auto_execute:
+            gate, gate_err = ask_ollama_gate(r, req.ollama_model, state.get("trades", []), proposal_side=action)
+            side_cn = "做空" if action == "short" else "做多"
             if gate is None:
                 action = "hold"
-                reason = f"本地AI審核無回應，安全觀望（{gate_err[:60]}）"
+                reason = f"AI審核無回應，安全觀望（{gate_err[:60]}）"
             elif not gate["approve"]:
                 action = "hold"
-                reason = f"本地AI({gate['model']})否決買單：{gate['reason']}"
+                reason = f"AI({gate['model']})否決{side_cn}：{gate['reason']}"
             else:
-                reason += f"｜本地AI({gate['model']})核准：{gate['reason']}"
+                reason += f"｜AI({gate['model']})核准{side_cn}：{gate['reason']}"
 
-        r["ai_action"] = "買入" if action == "buy" else "賣出" if action == "sell" else reason
+        r["ai_action"] = (
+            "🟢 做多" if action == "buy"
+            else "🔴 平多" if action == "sell"
+            else "🟣 做空" if action == "short"
+            else "🔵 平空" if action == "cover"
+            else reason
+        )
 
         if req.auto_execute and action == "buy" and state["cash"] >= min(req.order_amount, 200.0):
-            is_bounce_trial = (trend_dir == "down" and not r.get("near_down_target"))
-            cap_amt = min(req.order_amount * 0.5, 250.0) if is_bounce_trial else req.order_amount
-            buy_amt = min(cap_amt, state["cash"])
-            if buy_stop and buy_stop < price:
-                sl_dist = (price - buy_stop) / price
+            buy_amt = min(req.order_amount, state["cash"])
+            if stop_px and stop_px < price:
+                sl_dist = (price - stop_px) / price
                 if sl_dist >= 0.005:
-                    risk_pct = 0.01 if is_bounce_trial else 0.02
-                    risk_1r = float(state.get("initial_cash", 2000.0)) * risk_pct
+                    risk_1r = float(state.get("initial_cash", 2000.0)) * 0.02
                     buy_amt = min(buy_amt, risk_1r / sl_dist)
-                    reason += f"（以損定倉{int(risk_pct*100)}%，停損{buy_stop:.4f}，配置{buy_amt:.1f}）"
+                    reason += f"（以損定倉2%，停損{stop_px:.4f}，配置{buy_amt:.1f}）"
             state = execute_paper_trade(
                 market=r["market"], symbol=sym, side="buy", price=price,
                 amount=buy_amt,
-                note=f"[AI斐波掃描買入] {reason}",
+                note=f"[AI順勢做多] {reason}",
             )
-            actions_taken.append(f"買入 {sym} @ {price}")
-        elif req.auto_execute and action == "sell" and pos:
+            actions_taken.append(f"做多 {sym} @ {price}")
+        elif req.auto_execute and action == "short" and state["cash"] >= min(req.order_amount, 200.0):
+            short_amt = min(req.order_amount, state["cash"])
+            if stop_px and stop_px > price:
+                sl_dist = (stop_px - price) / price
+                if sl_dist >= 0.005:
+                    risk_1r = float(state.get("initial_cash", 2000.0)) * 0.02
+                    short_amt = min(short_amt, risk_1r / sl_dist)
+                    reason += f"（以損定倉2%，空單停損{stop_px:.4f}，保證金{short_amt:.1f}）"
+            state = execute_paper_trade(
+                market=r["market"], symbol=sym, side="short", price=price,
+                amount=short_amt,
+                note=f"[AI順勢做空] {reason}",
+            )
+            actions_taken.append(f"做空 {sym} @ {price}")
+        elif req.auto_execute and action == "sell" and pos and pos_side == "long":
             state = execute_paper_trade(
                 market=r["market"], symbol=sym, side="sell", price=price,
                 amount=pos["qty"] * price,
-                note=f"[AI斐波掃描賣出] {reason}",
+                note=f"[AI斐波平多] {reason}",
             )
-            actions_taken.append(f"賣出 {sym} @ {price}")
-            reflect_and_learn_async(state.get("trades", []), AUTO_CFG.get("ollama_model") or "qwen3.5:9b")
+            actions_taken.append(f"平多 {sym} @ {price}")
+            reflect_and_learn_async(
+                state.get("trades", []),
+                AUTO_CFG.get("ollama_model") or "qwen3.5:9b",
+                LIVE_NEWS_STATE.get("headlines"),
+                LIVE_NEWS_STATE.get("fxh", ""),
+            )
+        elif req.auto_execute and action == "cover" and pos and pos_side == "short":
+            state = execute_paper_trade(
+                market=r["market"], symbol=sym, side="cover", price=price,
+                amount=pos["qty"] * price,
+                note=f"[AI斐波平空] {reason}",
+            )
+            actions_taken.append(f"平空 {sym} @ {price}")
+            reflect_and_learn_async(
+                state.get("trades", []),
+                AUTO_CFG.get("ollama_model") or "qwen3.5:9b",
+                LIVE_NEWS_STATE.get("headlines"),
+                LIVE_NEWS_STATE.get("fxh", ""),
+            )
 
     return {"rows": rows, "actions_taken": actions_taken, "state": state}
 
@@ -662,33 +807,50 @@ def _record_actions(actions):
 
 
 def _handle_ws_tick(sym: str, price: float):
-    """Sub-second local price monitor: reacts immediately when live price crosses Fib SL/TP or entry zone."""
+    """Sub-second local price monitor: reacts immediately when live price crosses Long/Short Fib SL/TP or entry zone."""
     if not AUTO_CFG["enabled"]:
         return
     with _SNAP_LOCK:
         snap = _CRYPTO_SNAPSHOT.get(sym)
-    if not snap or snap.get("error"):
+    if not snap or snap.get("error") or snap.get("is_stable_or_flat"):
         return
 
     fib = snap.get("fibonacci") or {}
     fib_236 = fib.get("0.236")
     fib_500 = fib.get("0.5")
     fib_786 = fib.get("0.786")
+    fb = snap.get("fibonacci_bounce") or {}
+    fb_236 = fb.get("0.236")
+    fb_500 = fb.get("0.5")
+    fb_786 = fb.get("0.786")
 
     # Fast check without locking unless a trigger is actually hit
     state = load_state()
     pos = state.get("positions", {}).get(sym)
+    pos_side = (pos or {}).get("side", "long")
     should_trigger = False
     if pos and pos.get("qty", 0) > 0:
-        if (fib_236 and price >= fib_236) or (fib_786 and price < fib_786 * 0.995):
-            should_trigger = True
+        avg_p = float(pos.get("avg_price") or 0)
+        if pos_side == "short":
+            pnl_pct = ((avg_p - price) / avg_p * 100) if avg_p > 0 else 0.0
+            if (fb_236 and price <= fb_236) or (fb_786 and price > fb_786 * 1.005) or pnl_pct >= 4.0 or pnl_pct <= -3.5:
+                should_trigger = True
+        else:
+            pnl_pct = ((price - avg_p) / avg_p * 100) if avg_p > 0 else 0.0
+            if (fib_236 and price >= fib_236) or (fib_786 and price < fib_786 * 0.995) or pnl_pct <= -4.5:
+                should_trigger = True
     else:
-        if fib_500 and fib_786 and fib_786 <= price <= fib_500 and state.get("cash", 0) >= min(float(AUTO_CFG["order_amount"]), 200.0):
+        if state.get("cash", 0) >= min(float(AUTO_CFG["order_amount"]), 200.0):
             last_t = next((t for t in state.get("trades", []) if t.get("symbol") == sym), None)
             if not (last_t and (int(time.time()) - int(last_t.get("time", 0))) < 300):
-                has_bull = (snap.get("candle_bias") == "bullish" or snap.get("vol_bias") == "bullish")
-                if not snap.get("bear_rev") and (has_bull or snap.get("trend_dir") == "up"):
-                    should_trigger = True
+                trend_dir = snap.get("trend_dir", "range")
+                if (trend_dir == "up" or snap.get("r123_bull")) and fib_500 and fib_786 and fib_786 <= price <= fib_500:
+                    has_bull = (snap.get("candle_bias") == "bullish" or snap.get("vol_bias") == "bullish")
+                    if not snap.get("bear_rev") and (has_bull or trend_dir == "up"):
+                        should_trigger = True
+                elif trend_dir == "down" and fb_500 and fb_786 and fb_500 <= price <= fb_786:
+                    if snap.get("candle_bias") != "bullish":
+                        should_trigger = True
 
     if not should_trigger:
         return
@@ -810,11 +972,29 @@ def _live_news_loop():
         _AUTO_STOP.wait(5)
 
 
+def _ai_learning_loop():
+    """Continuously study live financial news + closed trades every 30 min to refine ai_memory.json (0% GPU)."""
+    _AUTO_STOP.wait(45)
+    while not _AUTO_STOP.is_set():
+        try:
+            state = load_state()
+            reflect_on_trades(
+                state.get("trades", []),
+                model=AUTO_CFG.get("ollama_model") or "qwen3.5:9b",
+                live_headlines=LIVE_NEWS_STATE.get("headlines"),
+                fxh_text=LIVE_NEWS_STATE.get("fxh", ""),
+            )
+        except Exception:
+            pass
+        _AUTO_STOP.wait(1800)
+
+
 def _start_auto_threads():
     for kind in ("crypto", "stock"):
         threading.Thread(target=_auto_loop, args=(kind,), daemon=True, name=f"auto-{kind}").start()
     threading.Thread(target=_crypto_ws_loop, daemon=True, name="auto-crypto-ws").start()
     threading.Thread(target=_live_news_loop, daemon=True, name="auto-live-news").start()
+    threading.Thread(target=_ai_learning_loop, daemon=True, name="auto-ai-learning").start()
 
 
 @app.get("/api/news/live")
@@ -881,4 +1061,9 @@ def api_ai_memory():
 def api_ai_reflect_now():
     state = load_state()
     model = AUTO_CFG.get("ollama_model") or "qwen3.5:9b"
-    return reflect_on_trades(state.get("trades", []), model=model)
+    return reflect_on_trades(
+        state.get("trades", []),
+        model=model,
+        live_headlines=LIVE_NEWS_STATE.get("headlines"),
+        fxh_text=LIVE_NEWS_STATE.get("fxh", ""),
+    )

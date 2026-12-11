@@ -54,11 +54,16 @@ def _execute_paper_trade_unlocked(
     if price <= 0 or amount <= 0:
         raise ValueError("價格與金額必須大於 0")
 
-    pos = state["positions"].get(symbol, {"qty": 0.0, "avg_price": 0.0, "market": market})
+    pos = state["positions"].get(
+        symbol, {"qty": 0.0, "avg_price": 0.0, "market": market, "side": "long", "margin": 0.0, "opened_at": 0}
+    )
+    pos_side = pos.get("side", "long")
     trade_id = f"T{int(time.time() * 1000)}"
     ts = int(time.time())
 
     if side == "buy":
+        if pos["qty"] > 0 and pos_side == "short":
+            raise ValueError(f"目前持有 {symbol} 空單，請先平空（cover）再開多")
         if amount > state["cash"]:
             raise ValueError(f"模擬現金不足（目前可用：{state['cash']:.2f}）")
         fee = amount * fee_rate
@@ -68,13 +73,17 @@ def _execute_paper_trade_unlocked(
         pos["qty"] = new_qty
         pos["avg_price"] = total_cost / new_qty if new_qty > 0 else price
         pos["market"] = market
+        pos["side"] = "long"
+        pos["opened_at"] = pos.get("opened_at") or ts
         state["positions"][symbol] = pos
         state["cash"] = round(state["cash"] - amount, 4)
         pnl = None
     elif side == "sell":
-        if pos["qty"] <= 0:
-            raise ValueError(f"目前沒有持有 {symbol}，無法賣出")
+        if pos["qty"] <= 0 or pos_side != "long":
+            raise ValueError(f"目前沒有持有 {symbol} 多單，無法賣出")
         qty = min(pos["qty"], amount / price)
+        if amount >= pos["qty"] * price * 0.999:
+            qty = pos["qty"]
         gross = qty * price
         fee = gross * fee_rate
         pnl = round((price - pos["avg_price"]) * qty - fee, 4)
@@ -84,8 +93,47 @@ def _execute_paper_trade_unlocked(
         else:
             state["positions"][symbol] = pos
         state["cash"] = round(state["cash"] + gross - fee, 4)
+    elif side == "short":
+        if pos["qty"] > 0 and pos_side == "long":
+            raise ValueError(f"目前持有 {symbol} 多單，請先賣出平多再開空")
+        if amount > state["cash"]:
+            raise ValueError(f"模擬現金（保證金）不足（目前可用：{state['cash']:.2f}）")
+        fee = amount * fee_rate
+        net_margin = amount - fee
+        qty = net_margin / price
+        total_notional = pos["qty"] * pos["avg_price"] + net_margin
+        new_qty = pos["qty"] + qty
+        pos["qty"] = new_qty
+        pos["avg_price"] = total_notional / new_qty if new_qty > 0 else price
+        pos["margin"] = round(float(pos.get("margin") or 0.0) + net_margin, 4)
+        pos["market"] = market
+        pos["side"] = "short"
+        pos["opened_at"] = pos.get("opened_at") or ts
+        state["positions"][symbol] = pos
+        state["cash"] = round(state["cash"] - amount, 4)
+        pnl = None
+    elif side == "cover":
+        if pos["qty"] <= 0 or pos_side != "short":
+            raise ValueError(f"目前沒有持有 {symbol} 空單，無法平空")
+        qty = min(pos["qty"], amount / price)
+        if amount >= pos["qty"] * price * 0.999:
+            qty = pos["qty"]
+        ratio = qty / pos["qty"] if pos["qty"] > 0 else 1.0
+        cur_margin = float(pos.get("margin") or (pos["qty"] * pos["avg_price"]))
+        released_margin = cur_margin * ratio
+        gross_pnl = (pos["avg_price"] - price) * qty
+        fee = (qty * price) * fee_rate
+        pnl = round(gross_pnl - fee, 4)
+        returned_cash = max(0.0, released_margin + gross_pnl - fee)
+        pos["qty"] = round(pos["qty"] - qty, 8)
+        pos["margin"] = round(max(0.0, cur_margin - released_margin), 4)
+        if pos["qty"] <= 1e-8:
+            state["positions"].pop(symbol, None)
+        else:
+            state["positions"][symbol] = pos
+        state["cash"] = round(state["cash"] + returned_cash, 4)
     else:
-        raise ValueError("side 必須為 buy 或 sell")
+        raise ValueError("side 必須為 buy、sell、short 或 cover")
 
     trade = {
         "id": trade_id,

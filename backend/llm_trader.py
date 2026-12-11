@@ -67,14 +67,44 @@ def fetch_feixiaohao_info(symbol: str) -> str:
     return "；".join(parts) if parts else "暫無非小號數據"
 
 
+_DEFAULT_RULES = [
+    "嚴禁交易任何穩定幣或60根K線振幅低於2%的無波動標的，避免白虧手續費",
+    "嚴格順勢多空雙做：日線多頭只做多、日線空頭只反彈做空，不逆勢接飛刀",
+    "美股與主流幣在極度恐慌(F&G<25)與日線空頭時，優先於斐波0.5~0.786反彈壓力位做空",
+    "獲利落袋至少須淨賺>=1.2%以上，避免0.2%來回手續費把微利單吃成虧損",
+    "以損定倉1R=2%嚴守停損：多單停損守Fib 0.786下方、空單停損守反彈Fib 0.786上方",
+]
+
+_DEFAULT_KNOWLEDGE = [
+    "【自然交易法】趨勢為主、斐波回撤為輔：上行趨勢找0.5~0.618支撐做多，下行趨勢找0.5~0.618反彈壓力做空",
+    "【量價與K線確認】支撐/壓力位須搭配止跌K線(長下影/陽包陰)或見頂K線(長上影/陰包陽)確認，減少假突破",
+    "【宏觀情緒風控】恐慌貪婪指數極低時市場易持續探底，應順空頭動能操作並嚴防死貓反彈打停損",
+]
+
+
 def load_ai_memory() -> Dict[str, Any]:
     with _MEMORY_LOCK:
         if not MEMORY_FILE.exists():
-            return {"rules": [], "reviews": [], "updated_at": None}
+            return {
+                "rules": list(_DEFAULT_RULES),
+                "knowledge": list(_DEFAULT_KNOWLEDGE),
+                "reviews": [],
+                "updated_at": None,
+            }
         try:
-            return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+            mem = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+            if not mem.get("rules"):
+                mem["rules"] = list(_DEFAULT_RULES)
+            if not mem.get("knowledge"):
+                mem["knowledge"] = list(_DEFAULT_KNOWLEDGE)
+            return mem
         except Exception:
-            return {"rules": [], "reviews": [], "updated_at": None}
+            return {
+                "rules": list(_DEFAULT_RULES),
+                "knowledge": list(_DEFAULT_KNOWLEDGE),
+                "reviews": [],
+                "updated_at": None,
+            }
 
 
 def save_ai_memory(mem: Dict[str, Any]) -> None:
@@ -86,9 +116,15 @@ def save_ai_memory(mem: Dict[str, Any]) -> None:
 def format_ai_memory() -> str:
     mem = load_ai_memory()
     rules = mem.get("rules") or []
-    if not rules:
-        return "（尚無累積守則，平倉後將自動複盤學習）"
-    return "\n".join(f"{i+1}. {r}" for i, r in enumerate(rules[:10]))
+    knowledge = mem.get("knowledge") or []
+    lines = []
+    if rules:
+        lines.append("【實戰操盤守則】")
+        lines.extend(f"{i+1}. {r}" for i, r in enumerate(rules[:10]))
+    if knowledge:
+        lines.append("【財經知識與操作手法筆記】")
+        lines.extend(f"- {k}" for k in knowledge[:6])
+    return "\n".join(lines) if lines else "（尚無累積守則，平倉後將自動複盤學習）"
 
 
 def freellm_chat_json(prompt: str, model: str = "", timeout: float = 25.0) -> Tuple[Dict[str, Any] | None, str, str]:
@@ -117,48 +153,89 @@ def freellm_chat_json(prompt: str, model: str = "", timeout: float = 25.0) -> Tu
         return None, f"FreeLLMAPI 連線失敗: {str(e)[:60]}", use_model
 
 
-def reflect_on_trades(trades: List[Dict[str, Any]], model: str = "auto:fast") -> Dict[str, Any]:
-    """Use FreeLLMAPI (0% local GPU load) to reflect on recent closed trades into ai_memory.json."""
-    closed = [t for t in (trades or []) if t.get("pnl") is not None][:10]
+def reflect_on_trades(
+    trades: List[Dict[str, Any]],
+    model: str = "auto:fast",
+    live_headlines: List[str] | None = None,
+    fxh_text: str = "",
+) -> Dict[str, Any]:
+    """Use FreeLLMAPI (0% local GPU load) to reflect on closed trades + macro news into ai_memory.json."""
+    closed = [t for t in (trades or []) if t.get("pnl") is not None][:12]
     mem = load_ai_memory()
-    if not closed:
+    if not closed and not live_headlines:
         return mem
     summary_lines = []
+    wins = 0
     for t in closed:
         pnl = float(t["pnl"])
+        if pnl > 0:
+            wins += 1
         tag = "獲利" if pnl > 0 else "虧損"
-        summary_lines.append(f"- {t.get('symbol')} {tag} {pnl:+.2f} @ {t.get('price')}｜{str(t.get('note',''))[:65]}")
-    existing = "\n".join(f"- {r}" for r in (mem.get("rules") or [])[:8]) or "無"
-    prompt = f"""你是正在自我進化的專業波段操盤手，請複盤以下最近已平倉的模擬交易紀錄，結合原有守則，提煉出 3 到 6 條最精簡、可直接執行的「實戰操盤守則」（每條 25 字內，繁體中文），幫助未來提高勝率、避開重複虧損。
+        side_lbl = {"buy": "開多", "sell": "平多", "short": "開空", "cover": "平空"}.get(str(t.get("side")), str(t.get("side")))
+        summary_lines.append(f"- {t.get('symbol')} [{side_lbl}] {tag} {pnl:+.2f} @ {t.get('price')}｜{str(t.get('note',''))[:65]}")
+    wr_line = f"近 {len(closed)} 筆已平倉勝率：{wins}/{len(closed)} ({wins/len(closed)*100:.1f}%)" if closed else "尚無新平倉紀錄（本次以最新財經宏觀新聞進修為主）"
+    existing_rules = "\n".join(f"- {r}" for r in (mem.get("rules") or [])[:8]) or "無"
+    existing_know = "\n".join(f"- {k}" for k in (mem.get("knowledge") or [])[:6]) or "無"
+    news_block = "\n".join(f"- {h}" for h in (live_headlines or [])[:6]) or "無"
+    fxh_line = fxh_text or fetch_feixiaohao_info("BTCUSDT")
 
-【原有守則】
-{existing}
+    prompt = f"""你是正在自我進化的專業順勢多空雙向操盤手（精通斐波那契自然交易法、123反轉法則、量價分析與總體財經宏觀）。
+請結合「最近已平倉交易複盤」與「最新財經/幣圈新聞與市場情緒」，持續精進你的 AI 記憶庫：
+1. 提煉 5 到 8 條最精簡、可直接執行的「實戰操盤守則」（每條 30 字內，涵蓋多空順勢、斐波止盈止損、避開假訊號與低勝率錯誤）。
+2. 整理 4 到 6 條「財經知識與操作手法進化筆記」（每條 40 字內，結合總經/美股/幣圈新聞、市場情緒與技術面操作心法）。
+
+【目前戰績】
+{wr_line}
+
+【原有操盤守則】
+{existing_rules}
+
+【原有財經知識筆記】
+{existing_know}
 
 【最近已平倉紀錄】
-{chr(10).join(summary_lines)}
+{chr(10).join(summary_lines) if summary_lines else '無'}
+
+【最新財經/宏觀/幣圈快訊與市場情緒】
+市場情緒：{fxh_line}
+{news_block}
 
 請嚴格只回傳 JSON：
-{{"rules": ["守則1", "守則2", ...], "summary": "一句話總結本次複盤重點(40字內)"}}"""
+{{"rules": ["守則1", "守則2", ...], "knowledge": ["【分類】財經知識或操作手法1", ...], "summary": "一句話總結本次複盤與學習重點(45字內)"}}"""
     data, err, used = freellm_chat_json(prompt, "auto:fast", timeout=30.0)
     if data and isinstance(data.get("rules"), list):
         clean_rules = [str(x).strip() for x in data["rules"] if str(x).strip()][:10]
+        clean_know = [str(x).strip() for x in (data.get("knowledge") or []) if str(x).strip()][:8]
         if clean_rules:
             mem["rules"] = clean_rules
+        if clean_know:
+            mem["knowledge"] = clean_know
+        if clean_rules or clean_know:
             mem["updated_at"] = int(time.time())
             mem["model"] = used
             reviews = mem.get("reviews") or []
             reviews.insert(0, {
                 "time": int(time.time()),
                 "model": used,
-                "summary": str(data.get("summary", "完成自動複盤"))[:80],
+                "summary": str(data.get("summary", "完成自動複盤與財經進修"))[:90],
             })
-            mem["reviews"] = reviews[:15]
+            mem["reviews"] = reviews[:20]
             save_ai_memory(mem)
     return mem
 
 
-def reflect_and_learn_async(trades: List[Dict[str, Any]], model: str = "qwen3.5:9b") -> None:
-    threading.Thread(target=reflect_on_trades, args=(trades, model), daemon=True, name="ai-reflect").start()
+def reflect_and_learn_async(
+    trades: List[Dict[str, Any]],
+    model: str = "qwen3.5:9b",
+    live_headlines: List[str] | None = None,
+    fxh_text: str = "",
+) -> None:
+    threading.Thread(
+        target=reflect_on_trades,
+        args=(trades, model, live_headlines, fxh_text),
+        daemon=True,
+        name="ai-reflect",
+    ).start()
 
 
 def load_env() -> Dict[str, str]:
@@ -424,31 +501,48 @@ RSI：{row.get('rsi14')}
     return {"approve": bool(ap), "reason": f"[單邊投票:{tag}] {rs}", "model": tag}, ""
 
 
-def ask_ollama_gate(row: Dict[str, Any], model: str = "", trades: List[Dict[str, Any]] | None = None) -> Tuple[Dict[str, Any] | None, str]:
-    """Safe FreeLLMAPI-only buy gate (no local GPU/Ollama load to prevent BSOD)."""
+def ask_ollama_gate(
+    row: Dict[str, Any],
+    model: str = "",
+    trades: List[Dict[str, Any]] | None = None,
+    proposal_side: str = "buy",
+) -> Tuple[Dict[str, Any] | None, str]:
+    """Safe FreeLLMAPI-only Long/Short risk gate (no local GPU/Ollama load to prevent BSOD)."""
     fib = row.get("fibonacci") or {}
+    fib_bounce = row.get("fibonacci_bounce") or {}
     fib_text = ", ".join(f"{k}:{v}" for k, v in fib.items()) if fib else "無"
+    fb_text = ", ".join(f"{k}:{v}" for k, v in fib_bounce.items()) if fib_bounce else "無"
     fxh_text = fetch_feixiaohao_info(str(row.get("symbol", "")))
     lessons = _summarize_trade_lessons(trades or [])
     memory_rules = format_ai_memory()
-    prompt = f"""你是嚴格的模擬盤風控審核員。規則引擎剛剛對下列標的提出「買入」，請你決定核准或否決。
+    is_short = (proposal_side == "short")
+    side_cn = "做空（Short）" if is_short else "做多（Buy）"
+    principles = (
+        """- 本次為「順勢做空」提案：必須確認日線為下降趨勢，價格反彈至斐波 0.5~0.786 壓力區且動能轉弱/出現見頂K線或量價背離才核准。
+- 若價格強勢放量突破壓力、出現底部止跌吞沒陽線、或已暴跌遠離壓力區（追空風險），請否決。
+- 參考非小號行情與恐慌貪婪指數，極度恐慌下仍須確認反彈受阻而非地板追空。
+- 不確定時寧可否決，保護本金。"""
+        if is_short
+        else """- 本次為「順勢做多」提案：斐波那契 0.5~0.786 買點要有止跌確認（止跌K線、量價止穩、日線上升趨勢或123多頭反轉）才核准。
+- 日線下降趨勢、出現看跌反轉訊號（長上影線、陰包陽、高檔爆量、123空頭反轉）時必須否決。
+- 參考非小號行情與恐慌貪婪指數，極度恐慌時嚴禁逆勢接飛刀。
+- 不確定時寧可否決，保護本金。"""
+    )
+    prompt = f"""你是嚴格的模擬盤順勢多空風控審核員。規則引擎剛剛對下列標的提出「{side_cn}」，請你決定核准或否決。
 審核原則：
-- 斐波那契買點要有止跌確認（止跌K線、量價止穩、日線上升趨勢）才核准。
-- 日線下降趨勢、出現反轉訊號（長上影線、陰包陽、高檔爆量、123空頭反轉）時要否決。
-- 參考非小號行情與恐慌貪婪指數，極度恐慌時須格外確認止跌不接飛刀。
-- 不確定時寧可否決，保護本金。
+{principles}
 
 標的：{row.get('symbol')}（市場：{row.get('market')}）
 最新價格：{row.get('price')}
 非小號行情與情緒：{fxh_text}
-斐波那契回撤位：{fib_text}
+斐波那契回撤位(多頭視角)：{fib_text}
+斐波那契反彈壓力位(空頭視角)：{fb_text}
 日線趨勢：{row.get('trend_dir')}
 最近已收線K線：{row.get('candle_text') or '無'}
 價量分析：{row.get('vol_text') or '無'}
-反轉訊號：{row.get('bear_txt') or '無'}
+看跌反轉訊號：{row.get('bear_txt') or '無'}
 RSI：{row.get('rsi14')}
 
-【AI 累積進化守則】
 {memory_rules}
 
 【過去交易教訓】

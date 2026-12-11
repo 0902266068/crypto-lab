@@ -253,8 +253,10 @@
           <label>進出場理由 / 複盤筆記</label>
           <input id="paper-note" type="text" placeholder="例如：突破均線、RSI超賣試單" style="width:100%;" />
         </div>
-        <button class="green" id="paper-buy-btn">模擬買入</button>
-        <button class="red" id="paper-sell-btn">模擬賣出</button>
+        <button class="green" id="paper-buy-btn">模擬做多</button>
+        <button class="red" id="paper-sell-btn">模擬平多</button>
+        <button class="ghost" id="paper-short-btn" style="border-color:#a855f7; color:#d8b4fe;">模擬做空</button>
+        <button class="ghost" id="paper-cover-btn" style="border-color:#38bdf8; color:#7dd3fc;">模擬平空</button>
       </div>
       <div style="background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:10px;">
         <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between;">
@@ -586,13 +588,25 @@
       let totalPosVal = 0;
       const htmlParts = posEntries.map(([sym, p]) => {
         const liveP = latestPrices[sym] || p.avg_price;
-        const val = p.qty * liveP;
+        const isShort = p.side === "short";
+        let val = 0, upnl = 0, upnlPct = 0;
+        if (isShort) {
+          const margin = Number(p.margin || (p.qty * p.avg_price));
+          upnl = (p.avg_price - liveP) * p.qty;
+          val = Math.max(0, margin + upnl);
+          upnlPct = p.avg_price > 0 ? ((p.avg_price - liveP) / p.avg_price * 100) : 0;
+        } else {
+          val = p.qty * liveP;
+          upnl = (liveP - p.avg_price) * p.qty;
+          upnlPct = p.avg_price > 0 ? ((liveP - p.avg_price) / p.avg_price * 100) : 0;
+        }
         totalPosVal += val;
-        const upnl = (liveP - p.avg_price) * p.qty;
-        const upnlPct = p.avg_price > 0 ? ((liveP - p.avg_price) / p.avg_price * 100) : 0;
         const cls = upnl >= 0 ? "up" : "down";
         const sign = upnl >= 0 ? "+" : "";
-        return `<span><b>${sym}</b>: ${Number(p.qty).toFixed(5)} (均價 ${Number(p.avg_price).toFixed(4)} / 現價 ${Number(liveP).toFixed(4)} / <b class="${cls}">${sign}${upnl.toFixed(2)} (${sign}${upnlPct.toFixed(2)}%)</b>)</span>`;
+        const sideTag = isShort
+          ? `<span style="color:#d8b4fe; font-weight:700;">[空]</span>`
+          : `<span style="color:#4ade80; font-weight:700;">[多]</span>`;
+        return `<span>${sideTag}<b>${sym}</b>: ${Number(p.qty).toFixed(5)} (均價 ${Number(p.avg_price).toFixed(4)} / 現價 ${Number(liveP).toFixed(4)} / <b class="${cls}">${sign}${upnl.toFixed(2)} (${sign}${upnlPct.toFixed(2)}%)</b>)</span>`;
       });
       document.getElementById("paper-positions").innerHTML = htmlParts.length ? htmlParts.join(" | ") : "無";
       const totalEquity = Number(st.cash) + totalPosVal;
@@ -618,16 +632,25 @@
       connectPortfolioStream(st.positions);
       updatePositionsLive();
 
-      document.getElementById("paper-tbody").innerHTML = (st.trades || []).map(t => `
+      const sideMeta = {
+        buy: { cls: "badge-buy", txt: "做多" },
+        sell: { cls: "badge-sell", txt: "平多" },
+        short: { cls: "badge-sell", txt: "做空" },
+        cover: { cls: "badge-buy", txt: "平空" },
+      };
+      document.getElementById("paper-tbody").innerHTML = (st.trades || []).map(t => {
+        const sm = sideMeta[t.side] || { cls: "badge-buy", txt: t.side };
+        return `
         <tr>
           <td>${fmtTime(t.time)}</td>
           <td>${t.symbol}</td>
-          <td><span class="badge ${t.side === 'buy' ? 'badge-buy' : 'badge-sell'}">${t.side === 'buy' ? '買入' : '賣出'}</span></td>
+          <td><span class="badge ${sm.cls}">${sm.txt}</span></td>
           <td>${t.price}</td>
           <td class="${t.pnl > 0 ? 'up' : t.pnl < 0 ? 'down' : ''}">${t.pnl !== null ? t.pnl : '--'}</td>
           <td><input value="${(t.note || '').replace(/"/g, '&quot;')}" onchange="saveNote('${t.id}', this.value)" style="width:100%; padding:3px 6px; font-size:12px;" /></td>
         </tr>
-      `).join("");
+      `;
+      }).join("");
     }
 
     async function paperTrade(side) {
@@ -688,6 +711,8 @@
     document.getElementById("bt-run-btn").addEventListener("click", runBacktest);
     document.getElementById("paper-buy-btn").addEventListener("click", () => paperTrade("buy"));
     document.getElementById("paper-sell-btn").addEventListener("click", () => paperTrade("sell"));
+    document.getElementById("paper-short-btn").addEventListener("click", () => paperTrade("short"));
+    document.getElementById("paper-cover-btn").addEventListener("click", () => paperTrade("cover"));
     document.getElementById("paper-reset-btn").addEventListener("click", async () => {
       const cap = prompt("輸入重置後的模擬本金：", "2000");
       if (!cap) return;
@@ -912,11 +937,22 @@
         const m = await res.json();
         const box = document.getElementById("ai-memory-box");
         const rules = m.rules || [];
-        if (!rules.length) {
-          box.textContent = "尚無累積守則（點「立即複盤學習」可立刻從歷史平倉紀錄學習）";
-        } else {
-          box.innerHTML = rules.map((r, i) => `<div>${i + 1}. ${r}</div>`).join("");
+        const knowledge = m.knowledge || [];
+        const latestRev = (m.reviews || [])[0];
+        let html = "";
+        if (latestRev && latestRev.summary) {
+          const tsStr = latestRev.time ? new Date(latestRev.time * 1000).toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+          html += `<div style="color:#38bdf8; margin-bottom:4px;">📝 最新複盤 (${tsStr})：${latestRev.summary}</div>`;
         }
+        if (rules.length) {
+          html += `<div style="color:#c084fc; font-weight:700; margin-top:2px;">⚔️ 實戰操盤守則（每筆平倉＋每30分自動進化）：</div>`;
+          html += rules.map((r, i) => `<div>${i + 1}. ${r}</div>`).join("");
+        }
+        if (knowledge.length) {
+          html += `<div style="color:#4ade80; font-weight:700; margin-top:6px;">📚 財經知識與操作手法筆記：</div>`;
+          html += knowledge.map(k => `<div>• ${k}</div>`).join("");
+        }
+        box.innerHTML = html || "尚無累積守則（點「立即複盤學習」可立刻從歷史平倉與財經新聞學習）";
       } catch (_) {}
     }
     document.getElementById("ai-reflect-btn").addEventListener("click", async (e) => {

@@ -128,6 +128,7 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
         "1.414": round(fib_low - diff * 0.414, 6),
     }
     fib_bounce = {
+        "0.236": round(fib_low + diff * 0.236, 6),
         "0.382": round(fib_low + diff * 0.382, 6),
         "0.5": round(fib_low + diff * 0.5, 6),
         "0.618": round(fib_low + diff * 0.618, 6),

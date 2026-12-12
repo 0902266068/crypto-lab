@@ -571,7 +571,11 @@ def _scan_one(item):
             "chip_bias": chip.get("bias", "neutral"),
             "chip_text": chip.get("text", ""),
             "chip_poc": chip.get("poc"),
+            "chip_val": chip.get("val"),
+            "chip_vah": chip.get("vah"),
             "chip_profit_pct": chip.get("profit_ratio_pct"),
+            "chip_trapped_pct": chip.get("trapped_ratio_pct"),
+            "chip_conc_pct": chip.get("concentration_pct"),
             "r123_bear": bool(r123.get("bearish")),
             "r123_bull": bool(r123.get("bullish")),
             "range_pct": round(range_pct, 2),
@@ -661,6 +665,240 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         "locked_pnl_pct": locked_pnl,
         "hit_trailing": hit_trailing,
         "eff_cb": eff_cb,
+    }
+
+
+def _parse_fng_value() -> Optional[int]:
+    """Extract current Fear & Greed Index (0-100) from LIVE_NEWS_STATE['fxh'] if available."""
+    import re
+    fxh = str(LIVE_NEWS_STATE.get("fxh") or "")
+    m = re.search(r"(\d{1,3})\s*/\s*100", fxh)
+    if m:
+        v = int(m.group(1))
+        if 0 <= v <= 100:
+            return v
+    return None
+
+
+def _daily_realized_pnl_pct(state: Dict[str, Any]) -> float:
+    """Compute today's realized PnL as % of initial_cash for institutional daily drawdown circuit breaker."""
+    init_cash = float(state.get("initial_cash") or 2000.0)
+    if init_cash <= 0:
+        return 0.0
+    now_local = time.localtime()
+    day_start = int(time.mktime((now_local.tm_year, now_local.tm_mon, now_local.tm_mday, 0, 0, 0, 0, 0, -1)))
+    day_pnl = 0.0
+    for t in state.get("trades") or []:
+        if t.get("pnl") is not None and int(t.get("time") or 0) >= day_start:
+            day_pnl += float(t["pnl"])
+    return round(day_pnl / init_cash * 100.0, 2)
+
+
+def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
+    """Institutional 5-Factor Quantitative Confluence Engine (0-100 score):
+      1. Natural Trading Trend (25 pts)
+      2. Fibonacci Golden Pocket & R:R >= 1.5 Geometry (25 pts)
+      3. Chip Distribution / Volume Profile POC & Trapped Ratio (20 pts)
+      4. 123 Reversal + Candle + Volume-Price Confirmation (20 pts)
+      5. Macro Sentiment / Fear & Greed Cycle Filter (10 pts)
+    Returns {"score", "grade", "rr", "sl", "tp", "risk_pct", "veto", "summary"}.
+    """
+    price = float(r["price"])
+    trend_dir = r.get("trend_dir", "range")
+    fib = r.get("fibonacci") or {}
+    fb = r.get("fibonacci_bounce") or {}
+    poc = r.get("chip_poc")
+    profit_pct = r.get("chip_profit_pct")
+    trapped_pct = r.get("chip_trapped_pct")
+    conc_pct = r.get("chip_conc_pct")
+    chip_bias = r.get("chip_bias", "neutral")
+    fng = _parse_fng_value()
+
+    score = 0
+    notes = []
+    veto = ""
+    sl_px, tp_px = None, None
+
+    if side == "buy":
+        fib_0, fib_236, fib_500, fib_618, fib_786, fib_1 = (
+            fib.get("0"), fib.get("0.236"), fib.get("0.5"), fib.get("0.618"), fib.get("0.786"), fib.get("1")
+        )
+        # Pillar 1: Natural Trading Trend (25 pts)
+        if trend_dir == "up":
+            score += 25
+            notes.append("日線多頭")
+        elif r.get("r123_bull"):
+            score += 20
+            notes.append("123多頭反轉")
+        else:
+            veto = "日線非多頭且無123多頭反轉"
+
+        # Pillar 2: Fibonacci Golden Pocket + R:R >= 1.5 (25 pts)
+        if fib_500 and fib_786 and fib_786 <= price <= fib_500:
+            sl_px = round(max(fib_786 * 0.995, price * 0.96), 10)
+            tp_px = round(fib_236, 10) if (fib_236 and fib_236 > price * 1.015) else round(price * 1.05, 10)
+            if fib_0 and fib_1 and fib_0 > fib_1:
+                retr = (fib_0 - price) / (fib_0 - fib_1)
+                if 0.56 <= retr <= 0.68:
+                    score += 25
+                    notes.append(f"黃金口袋({retr:.2f})")
+                else:
+                    score += 18
+                    notes.append(f"Fib回撤({retr:.2f})")
+            else:
+                score += 18
+        else:
+            veto = veto or "未落於Fib 0.5~0.786區間"
+
+        # Pillar 3: Chip Distribution POC & Trapped Ratio (20 pts)
+        if poc:
+            near_poc_sup = (price >= poc * 0.985)
+            if trapped_pct is not None and trapped_pct >= 75:
+                veto = veto or f"上方籌碼套牢盤高達{trapped_pct}%，解套賣壓過重禁做多"
+            elif chip_bias == "bullish" or (near_poc_sup and (trapped_pct or 50) <= 55):
+                score += 18
+                notes.append(f"POC支撐(獲利盤{profit_pct}%)")
+            elif near_poc_sup:
+                score += 12
+                notes.append("貼近POC成本線")
+            else:
+                score += 5
+            if conc_pct is not None and conc_pct <= 15:
+                score += 2
+                notes.append("籌碼高集中")
+        else:
+            score += 10  # neutral when volume profile unavailable
+
+        # Pillar 4: 123 + Candle + Volume-Price (20 pts)
+        if r.get("bear_rev"):
+            veto = veto or f"出現看跌反轉({r.get('bear_txt')})"
+        if r.get("candle_bias") == "bullish":
+            score += 10
+            notes.append("止跌K")
+        if r.get("vol_bias") == "bullish":
+            score += 10
+            notes.append("量價止穩")
+        elif r.get("candle_bias") != "bearish" and r.get("vol_bias") != "bearish" and trend_dir == "up":
+            score += 6
+
+        # Pillar 5: Macro Sentiment / Cycle Filter (10 pts)
+        if fng is not None:
+            if fng <= 15 and not r.get("r123_bull"):
+                score += 2  # Extreme fear knife protection
+                notes.append(f"極度恐慌(F&G={fng})減權")
+            elif fng >= 82:
+                score += 3
+                notes.append(f"極度貪婪(F&G={fng})防見頂")
+            else:
+                score += 9
+        else:
+            score += 7
+
+    else:  # side == "short"
+        fb_236, fb_500, fb_618, fb_786 = fb.get("0.236"), fb.get("0.5"), fb.get("0.618"), fb.get("0.786")
+        fib_0, fib_1 = fib.get("0"), fib.get("1")
+        # Pillar 1: Natural Trading Trend (25 pts)
+        if trend_dir == "down" and not r.get("r123_bull"):
+            score += 25
+            notes.append("日線空頭")
+        else:
+            veto = "日線非下降趨勢或出現123多頭反轉"
+
+        # Pillar 2: Fibonacci Bounce Golden Pocket + R:R >= 1.5 (25 pts)
+        if fb_500 and fb_786 and fb_500 <= price <= fb_786:
+            sl_px = round(min(fb_786 * 1.005, price * 1.035), 10)
+            tp_px = round(fb_236, 10) if (fb_236 and fb_236 < price * 0.985) else round(price * 0.95, 10)
+            if fib_0 and fib_1 and fib_0 > fib_1:
+                b_ratio = (price - fib_1) / (fib_0 - fib_1)
+                if 0.56 <= b_ratio <= 0.68:
+                    score += 25
+                    notes.append(f"空頭黃金壓力({b_ratio:.2f})")
+                else:
+                    score += 18
+                    notes.append(f"反彈壓力({b_ratio:.2f})")
+            else:
+                score += 18
+        else:
+            veto = veto or "未反彈至Fib 0.5~0.786壓力區"
+
+        # Pillar 3: Chip Distribution POC & Trapped Overhead Supply (20 pts)
+        if poc:
+            below_or_at_poc = (price <= poc * 1.02)
+            if profit_pct is not None and profit_pct >= 80 and price > poc * 1.03:
+                veto = veto or f"獲利盤高達{profit_pct}%且突破POC上方，防軋空禁做空"
+            elif chip_bias == "bearish" or (below_or_at_poc and (trapped_pct or 50) >= 55):
+                score += 18
+                notes.append(f"POC下方套牢{trapped_pct}%")
+            elif below_or_at_poc:
+                score += 12
+                notes.append("觸及POC解套壓")
+            else:
+                score += 5
+            if conc_pct is not None and conc_pct <= 15:
+                score += 2
+                notes.append("籌碼集中破位")
+        else:
+            score += 10
+
+        # Pillar 4: 123 + Candle + Volume-Price (20 pts)
+        if r.get("candle_bias") == "bullish":
+            veto = veto or "4H出現強勢陽線，暫不逆勢硬空"
+        if r.get("bear_rev") or r.get("candle_bias") == "bearish":
+            score += 10
+            notes.append("見頂/受阻K")
+        if r.get("vol_bias") == "bearish":
+            score += 10
+            notes.append("量價偏空")
+        elif (r.get("rsi14") or 50) >= 52 and r.get("candle_bias") != "bullish":
+            score += 6
+            notes.append(f"RSI反彈({r.get('rsi14')})")
+        if r.get("r123_bear"):
+            score = min(100, score + 4)
+            notes.append("123空頭")
+
+        # Pillar 5: Macro Sentiment / Cycle Filter (10 pts)
+        if fng is not None:
+            if fng <= 25:
+                score += 10
+                notes.append(f"恐慌順勢(F&G={fng})")
+            elif fng >= 78 and r.get("bear_rev"):
+                score += 10
+                notes.append(f"貪婪見頂(F&G={fng})")
+            else:
+                score += 7
+        else:
+            score += 7
+
+    # Natural Risk-Reward Geometry Check (must have R:R >= 1.5!)
+    rr = 0.0
+    if sl_px and tp_px:
+        risk = abs(price - sl_px)
+        reward = abs(tp_px - price)
+        if risk > 0:
+            rr = round(reward / risk, 2)
+            if rr < 1.5:
+                veto = veto or f"天然盈虧比 R:R={rr:.2f} < 1.5，數學期望值不足放棄進場"
+
+    score = max(0, min(100, int(score)))
+    if score >= 90:
+        grade, risk_pct = "SS級", 0.025
+    elif score >= 80:
+        grade, risk_pct = "S級", 0.020
+    elif score >= 70:
+        grade, risk_pct = "A級", 0.015
+    else:
+        grade, risk_pct = "觀察", 0.0
+
+    summary = f"[量化{score}分/{grade}｜R:R={rr:.2f}｜{'＋'.join(notes[:5])}]"
+    return {
+        "score": score,
+        "grade": grade,
+        "rr": rr,
+        "sl": sl_px,
+        "tp": tp_px,
+        "risk_pct": risk_pct,
+        "veto": veto,
+        "summary": summary,
     }
 
 
@@ -767,58 +1005,49 @@ def _apply_scan(req: ScanAllRequest, rows):
             if r.get("is_stable_or_flat"):
                 reason = f"振幅過低({r.get('range_pct', 0)}%)，自動排除穩定幣/無波動標的"
             else:
+                max_pos = int(AUTO_CFG.get("max_positions", 4))
+                daily_limit = float(AUTO_CFG.get("daily_loss_limit_pct", -4.0))
+                min_qscore = int(AUTO_CFG.get("min_quant_score", 70))
+                cur_daily_pnl = _daily_realized_pnl_pct(state)
+                open_cnt = len(state.get("positions") or {})
+
                 last_t = next((t for t in state.get("trades", []) if t.get("symbol") == sym), None)
                 recently_traded = bool(last_t and (int(time.time()) - int(last_t.get("time", 0))) < 300)
                 in_long_zone = bool(fib_500 and fib_786 and fib_786 <= price <= fib_500)
                 in_short_zone = bool(fb_500 and fb_786 and fb_500 <= price <= fb_786)
+                q_risk_pct = 0.02
+                q_tp_px = None
 
-                if recently_traded and (in_long_zone or in_short_zone):
+                if cur_daily_pnl <= daily_limit:
+                    reason = f"🛡️ 觸發單日風控熔斷(今日已實現{cur_daily_pnl:+.2f}% <= {daily_limit}%)，今日暫停開新倉"
+                elif open_cnt >= max_pos:
+                    reason = f"🛡️ 已達機構最大同時持倉上限({open_cnt}/{max_pos}檔)，控管組合曝險"
+                elif recently_traded and (in_long_zone or in_short_zone):
                     reason = "剛交易過，5分鐘冷卻中（防止反覆洗盤）"
                 elif state["cash"] >= min(req.order_amount, 200.0):
-                    has_bull_confirm = (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish")
-                    has_bear_confirm = bool(
-                        r.get("bear_rev")
-                        or r.get("candle_bias") == "bearish"
-                        or r.get("vol_bias") == "bearish"
-                        or ((r.get("rsi14") or 50) >= 52 and r.get("candle_bias") != "bullish")
-                    )
-                    # Option A: Strict Trend-Following Long & Short
+                    cand_side = None
                     if (trend_dir == "up" or r.get("r123_bull")) and in_long_zone:
-                        if r.get("bear_rev"):
-                            reason = f"多頭回踩Fib但出現看跌訊號({r.get('bear_txt')})，等收線"
-                        elif has_bull_confirm or trend_dir == "up":
-                            confirm = []
-                            if trend_dir == "up":
-                                confirm.append("日線上升趨勢")
-                            if r.get("r123_bull"):
-                                confirm.append("123多頭反轉")
-                            if r.get("candle_bias") == "bullish":
-                                confirm.append(f"止跌K線({r.get('candle_text')})")
-                            if r.get("vol_bias") == "bullish":
-                                confirm.append(f"量價止穩({r.get('vol_text')})")
-                            action = "buy"
-                            stop_px = fib_786 * 0.995
-                            reason = "順勢做多：回踩Fib 0.5~0.786 + " + "＋".join(confirm)
-                        else:
-                            reason = "回踩Fib支撐但無K線/量價止跌確認，觀望"
+                        cand_side = "buy"
                     elif trend_dir == "down" and in_short_zone:
-                        if r.get("candle_bias") == "bullish":
-                            reason = "日線下跌但4H出現強勢陽線，暫不急空"
-                        elif has_bear_confirm:
-                            confirm = ["日線下降趨勢"]
-                            if r.get("bear_rev"):
-                                confirm.append(f"見頂反轉({r.get('bear_txt')})")
-                            elif r.get("candle_bias") == "bearish":
-                                confirm.append(f"受阻K線({r.get('candle_text')})")
-                            if r.get("vol_bias") == "bearish":
-                                confirm.append(f"量價偏空({r.get('vol_text')})")
-                            action = "short"
-                            stop_px = fb_786 * 1.005
-                            reason = "順勢做空：反彈Fib 0.5~0.786壓力 + " + "＋".join(confirm)
-                        else:
-                            reason = "日線下降趨勢反彈壓力區，等受阻確認"
+                        cand_side = "short"
                     elif trend_dir == "down" and in_long_zone:
-                        reason = "日線下降趨勢嚴禁逆勢抄底（改等反彈0.5~0.786做空）"
+                        reason = "日線下降趨勢嚴禁逆勢抄底（改等反彈0.5~0.786＋POC壓力做空）"
+
+                    if cand_side:
+                        q = _evaluate_quant_confluence(r, cand_side)
+                        r["quant_score"] = q["score"]
+                        r["quant_rr"] = q["rr"]
+                        if q["veto"]:
+                            reason = f"量化風控攔截({q['score']}分)：{q['veto']}"
+                        elif q["score"] < min_qscore:
+                            reason = f"多因子共振分數不足({q['score']}/{min_qscore}分)｜{q['summary']}"
+                        else:
+                            action = cand_side
+                            stop_px = q["sl"]
+                            q_tp_px = q["tp"]
+                            q_risk_pct = q["risk_pct"]
+                            side_cn = "順勢做多" if cand_side == "buy" else "順勢做空"
+                            reason = f"{side_cn} {q['summary']}"
 
         # AI risk gate: BUY & SHORT entries wait for AI approval; exits (sell/cover) are never delayed.
         if action in ("buy", "short") and req.ai_gate and req.auto_execute:
@@ -846,34 +1075,34 @@ def _apply_scan(req: ScanAllRequest, rows):
             if stop_px and stop_px < price:
                 sl_dist = (price - stop_px) / price
                 if sl_dist >= 0.005:
-                    risk_1r = float(state.get("initial_cash", 2000.0)) * 0.02
+                    risk_1r = float(state.get("initial_cash", 2000.0)) * q_risk_pct
                     buy_amt = min(buy_amt, risk_1r / sl_dist)
-                    reason += f"（以損定倉2%，停損{stop_px:.4f}，配置{buy_amt:.1f}）"
+                    reason += f"（分數凱利風險{q_risk_pct*100:.1f}%，停損{stop_px:.4f}，配置{buy_amt:.1f}）"
             state = execute_paper_trade(
                 market=r["market"], symbol=sym, side="buy", price=price,
                 amount=buy_amt,
-                note=f"[AI順勢做多] {reason}",
+                note=f"[AI機構多因子做多] {reason}",
             )
-            init_sl = round(max(stop_px or (price * 0.96), price * 0.96), 6)
-            init_tp = round(fib_236, 6) if (fib_236 and fib_236 > price * 1.015) else round(price * 1.04, 6)
-            state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0)
+            init_sl = round(max(stop_px or (price * 0.96), price * 0.96), 10)
+            init_tp = round(q_tp_px or fib_236 or (price * 1.05), 10)
+            state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
             actions_taken.append(f"做多 {sym} @ {price}")
         elif req.auto_execute and action == "short" and state["cash"] >= min(req.order_amount, 200.0):
             short_amt = min(req.order_amount, state["cash"])
             if stop_px and stop_px > price:
                 sl_dist = (stop_px - price) / price
                 if sl_dist >= 0.005:
-                    risk_1r = float(state.get("initial_cash", 2000.0)) * 0.02
+                    risk_1r = float(state.get("initial_cash", 2000.0)) * q_risk_pct
                     short_amt = min(short_amt, risk_1r / sl_dist)
-                    reason += f"（以損定倉2%，空單停損{stop_px:.4f}，保證金{short_amt:.1f}）"
+                    reason += f"（分數凱利風險{q_risk_pct*100:.1f}%，空單停損{stop_px:.4f}，保證金{short_amt:.1f}）"
             state = execute_paper_trade(
                 market=r["market"], symbol=sym, side="short", price=price,
                 amount=short_amt,
-                note=f"[AI順勢做空] {reason}",
+                note=f"[AI機構多因子做空] {reason}",
             )
-            init_sl = round(min(stop_px or (price * 1.035), price * 1.035), 6)
-            init_tp = round(fb_236, 6) if (fb_236 and fb_236 < price * 0.985) else round(price * 0.96, 6)
-            state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0)
+            init_sl = round(min(stop_px or (price * 1.035), price * 1.035), 10)
+            init_tp = round(q_tp_px or fb_236 or (price * 0.95), 10)
+            state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
             actions_taken.append(f"做空 {sym} @ {price}")
         elif req.auto_execute and action == "sell" and pos and pos_side == "long":
             state = execute_paper_trade(
@@ -912,6 +1141,7 @@ AUTO_CFG: Dict[str, Any] = {
     "enabled": True, "order_amount": 400.0, "crypto_sec": 60, "stock_sec": 120,
     "ai_gate": True, "ollama_model": "crypto-trader-ai:latest",
     "trailing_enabled": True, "trailing_activate_pct": 1.5, "trailing_callback_pct": 0.8,
+    "min_quant_score": 70, "max_positions": 4, "daily_loss_limit_pct": -4.0,
 }
 AUTO_STATUS: Dict[str, Any] = {
     "crypto": {"last_run": None, "error": ""},
@@ -1252,6 +1482,9 @@ def api_news_live():
 
 @app.get("/api/auto/status")
 def api_auto_status():
+    st = load_state()
+    daily_pnl = _daily_realized_pnl_pct(st)
+    daily_lim = float(AUTO_CFG.get("daily_loss_limit_pct", -4.0))
     return {
         "enabled": AUTO_CFG["enabled"],
         "order_amount": AUTO_CFG["order_amount"],
@@ -1260,6 +1493,12 @@ def api_auto_status():
         "trailing_enabled": AUTO_CFG["trailing_enabled"],
         "trailing_activate_pct": AUTO_CFG["trailing_activate_pct"],
         "trailing_callback_pct": AUTO_CFG["trailing_callback_pct"],
+        "min_quant_score": AUTO_CFG["min_quant_score"],
+        "max_positions": AUTO_CFG["max_positions"],
+        "daily_loss_limit_pct": daily_lim,
+        "daily_pnl_pct": daily_pnl,
+        "circuit_breaker_active": daily_pnl <= daily_lim,
+        "open_positions_count": len(st.get("positions") or {}),
         "crypto_sec": AUTO_CFG["crypto_sec"],
         "stock_sec": AUTO_CFG["stock_sec"],
         "crypto_last_run": AUTO_STATUS["crypto"]["last_run"],
@@ -1280,6 +1519,9 @@ class AutoConfigRequest(BaseModel):
     trailing_enabled: Optional[bool] = None
     trailing_activate_pct: Optional[float] = None
     trailing_callback_pct: Optional[float] = None
+    min_quant_score: Optional[int] = None
+    max_positions: Optional[int] = None
+    daily_loss_limit_pct: Optional[float] = None
 
 
 @app.post("/api/auto/config")
@@ -1298,6 +1540,12 @@ def api_auto_config(req: AutoConfigRequest):
         AUTO_CFG["trailing_activate_pct"] = round(float(req.trailing_activate_pct), 2)
     if req.trailing_callback_pct is not None and req.trailing_callback_pct >= 0.3:
         AUTO_CFG["trailing_callback_pct"] = round(float(req.trailing_callback_pct), 2)
+    if req.min_quant_score is not None and 50 <= req.min_quant_score <= 95:
+        AUTO_CFG["min_quant_score"] = int(req.min_quant_score)
+    if req.max_positions is not None and 1 <= req.max_positions <= 10:
+        AUTO_CFG["max_positions"] = int(req.max_positions)
+    if req.daily_loss_limit_pct is not None and -20.0 <= req.daily_loss_limit_pct <= -1.0:
+        AUTO_CFG["daily_loss_limit_pct"] = round(float(req.daily_loss_limit_pct), 1)
     return api_auto_status()
 
 

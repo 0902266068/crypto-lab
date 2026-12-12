@@ -940,16 +940,19 @@
           document.getElementById("trail-cb").value = s.trailing_callback_pct;
         }
         const stEl = document.getElementById("scan-status");
+        const riskTag = s.circuit_breaker_active
+          ? `🚨 單日熔斷啟動(今日${s.daily_pnl_pct}%)｜`
+          : `🛡️ 機構風控(門檻${s.min_quant_score ?? 70}分｜持倉${s.open_positions_count ?? 0}/${s.max_positions ?? 4}｜今日${(s.daily_pnl_pct ?? 0) >= 0 ? "+" : ""}${s.daily_pnl_pct ?? 0}%)｜`;
         if (s.errors && s.errors.length) {
           stEl.textContent = `⚠️ ${s.errors[0]}`;
         } else if (s.recent_actions && s.recent_actions.length) {
           const a = s.recent_actions[0];
-          const wsTag = s.ws_connected ? `🟢 秒級監控中(${s.ws_ticks}筆報價)｜` : "";
-          stEl.textContent = `${wsTag}✅ 最新操作 ${new Date(a.time * 1000).toLocaleTimeString("zh-TW")}：${a.text}`;
+          const wsTag = s.ws_connected ? `🟢 秒級監控(${s.ws_ticks}筆)｜` : "";
+          stEl.textContent = `${riskTag}${wsTag}✅ ${new Date(a.time * 1000).toLocaleTimeString("zh-TW")} ${a.text}`;
         } else if (s.enabled && s.ws_connected) {
-          stEl.textContent = `🟢 本地秒級監控中（已收 ${s.ws_ticks} 筆即時報價｜4H結構每${s.crypto_sec}秒同步）`;
+          stEl.textContent = `${riskTag}🟢 秒級監控中（${s.ws_ticks}筆報價｜4H結構每${s.crypto_sec}秒同步）`;
         } else if (s.enabled && s.crypto_last_run) {
-          stEl.textContent = `監控中（最近檢查 ${new Date(s.crypto_last_run * 1000).toLocaleTimeString("zh-TW")}）`;
+          stEl.textContent = `${riskTag}監控中（最近檢查 ${new Date(s.crypto_last_run * 1000).toLocaleTimeString("zh-TW")}）`;
         }
         loadPaper();
       } catch (_) {}

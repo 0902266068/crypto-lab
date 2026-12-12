@@ -12,10 +12,11 @@ import pandas as pd
 
 from backend.market_data import fetch_ohlcv, get_symbols, to_tradingview_symbol
 from backend.analysis import compute_indicators, build_analysis_summary, run_backtest, learn_fibonacci_stats, detect_trend
-from backend.paper_trader import load_state, reset_account, execute_paper_trade, update_trade_note, TRADE_LOCK
+from backend.paper_trader import load_state, reset_account, execute_paper_trade, update_trade_note, update_position_meta, TRADE_LOCK
 from backend.llm_trader import (
     fetch_market_news, ask_freellmapi_decision, evaluate_news_credibility_fallback,
     ask_ollama_gate, load_ai_memory, reflect_on_trades, reflect_and_learn_async,
+    review_open_position_ai,
 )
 
 _AUTO_STOP = threading.Event()
@@ -623,30 +624,57 @@ def _apply_scan(req: ScanAllRequest, rows):
         if pos and pos["qty"] > 0 and pos_side == "long":
             avg_p = float(pos["avg_price"])
             pnl_pct = ((price - avg_p) / avg_p * 100) if avg_p > 0 else 0.0
-            if fib_236 and price >= fib_236:
-                action, reason = "sell", f"多單觸及Fib 0.236止盈({pnl_pct:+.1f}%)"
-            elif (fib_786 and price < fib_786 * 0.995) or pnl_pct <= -4.5:
-                action, reason = "sell", f"多單跌破Fib 0.786/風控停損({pnl_pct:+.1f}%)"
+            peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct)
+            dyn_sl = pos.get("sl_price")
+            dyn_tp = pos.get("tp_price")
+            # Auto-init SL/TP & update peak PnL + breakeven protection
+            new_sl = dyn_sl or (round(min(fib_786 * 0.995, avg_p * 0.96), 6) if fib_786 else round(avg_p * 0.96, 6))
+            new_tp = dyn_tp or (round(fib_236, 6) if (fib_236 and fib_236 > avg_p * 1.015) else round(avg_p * 1.04, 6))
+            if peak_pnl >= 1.8:
+                be_sl = round(avg_p * 1.003, 6)
+                if be_sl > new_sl:
+                    new_sl = be_sl
+            if peak_pnl != pos.get("peak_pnl_pct") or new_sl != dyn_sl or new_tp != dyn_tp:
+                state = update_position_meta(sym, peak_pnl_pct=round(peak_pnl, 2), sl_price=new_sl, tp_price=new_tp)
+            if (new_tp and price >= new_tp) or (fib_236 and price >= fib_236 and pnl_pct >= 1.2):
+                action, reason = "sell", f"多單觸及止盈目標({pnl_pct:+.1f}%)"
+            elif peak_pnl >= 2.8 and pnl_pct <= peak_pnl - 1.0:
+                action, reason = "sell", f"多單觸發移動停利(最高{peak_pnl:+.1f}%回落至{pnl_pct:+.1f}%)"
+            elif (new_sl and price <= new_sl) or (fib_786 and price < fib_786 * 0.995) or pnl_pct <= -4.0:
+                action, reason = "sell", f"多單觸發停損保護({pnl_pct:+.1f}%)"
             elif r.get("r123_bear") and fib_500 and price < fib_500:
                 action, reason = "sell", f"多單遇123空頭反轉出場({pnl_pct:+.1f}%)"
             elif pnl_pct >= 1.2 and r.get("bear_rev") and fib_500 and price >= fib_500:
                 action, reason = "sell", f"多單淨賺遇反轉訊號({r.get('bear_txt')})落袋({pnl_pct:+.1f}%)"
             else:
-                reason = f"多單持倉中({pnl_pct:+.1f}%)"
+                reason = f"多單持倉中({pnl_pct:+.1f}%｜SL:{new_sl}/TP:{new_tp})"
         elif pos and pos["qty"] > 0 and pos_side == "short":
             avg_p = float(pos["avg_price"])
             pnl_pct = ((avg_p - price) / avg_p * 100) if avg_p > 0 else 0.0
+            peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct)
+            dyn_sl = pos.get("sl_price")
+            dyn_tp = pos.get("tp_price")
+            new_sl = dyn_sl or (round(min(fb_786 * 1.005, avg_p * 1.035), 6) if fb_786 else round(avg_p * 1.035, 6))
+            new_tp = dyn_tp or (round(fb_236, 6) if (fb_236 and fb_236 < avg_p * 0.985) else round(avg_p * 0.96, 6))
+            if peak_pnl >= 1.8:
+                be_sl = round(avg_p * 0.997, 6)
+                if be_sl < new_sl:
+                    new_sl = be_sl
+            if peak_pnl != pos.get("peak_pnl_pct") or new_sl != dyn_sl or new_tp != dyn_tp:
+                state = update_position_meta(sym, peak_pnl_pct=round(peak_pnl, 2), sl_price=new_sl, tp_price=new_tp)
             has_bull_rev = (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish")
-            if (fb_236 and price <= fb_236) or pnl_pct >= 4.0:
-                action, reason = "cover", f"空單觸及下檔目標止盈({pnl_pct:+.1f}%)"
-            elif (fb_786 and price > fb_786 * 1.005) or pnl_pct <= -3.5:
-                action, reason = "cover", f"空單突破反彈Fib 0.786/風控停損({pnl_pct:+.1f}%)"
+            if (new_tp and price <= new_tp) or (fb_236 and price <= fb_236 and pnl_pct >= 1.2) or pnl_pct >= 4.0:
+                action, reason = "cover", f"空單觸及下檔止盈目標({pnl_pct:+.1f}%)"
+            elif peak_pnl >= 2.8 and pnl_pct <= peak_pnl - 1.0:
+                action, reason = "cover", f"空單觸發移動停利(最高{peak_pnl:+.1f}%回落至{pnl_pct:+.1f}%)"
+            elif (new_sl and price >= new_sl) or (fb_786 and price > fb_786 * 1.005) or pnl_pct <= -3.5:
+                action, reason = "cover", f"空單觸發停損保護({pnl_pct:+.1f}%)"
             elif r.get("r123_bull") and fb_500 and price > fb_500:
                 action, reason = "cover", f"空單遇123多頭反轉出場({pnl_pct:+.1f}%)"
             elif pnl_pct >= 1.2 and has_bull_rev and fb_500 and price <= fb_500:
                 action, reason = "cover", f"空單淨賺遇止跌訊號落袋({pnl_pct:+.1f}%)"
             else:
-                reason = f"空單持倉中({pnl_pct:+.1f}%)"
+                reason = f"空單持倉中({pnl_pct:+.1f}%｜SL:{new_sl}/TP:{new_tp})"
         else:
             if r.get("is_stable_or_flat"):
                 reason = f"振幅過低({r.get('range_pct', 0)}%)，自動排除穩定幣/無波動標的"
@@ -738,6 +766,9 @@ def _apply_scan(req: ScanAllRequest, rows):
                 amount=buy_amt,
                 note=f"[AI順勢做多] {reason}",
             )
+            init_sl = round(max(stop_px or (price * 0.96), price * 0.96), 6)
+            init_tp = round(fib_236, 6) if (fib_236 and fib_236 > price * 1.015) else round(price * 1.04, 6)
+            state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0)
             actions_taken.append(f"做多 {sym} @ {price}")
         elif req.auto_execute and action == "short" and state["cash"] >= min(req.order_amount, 200.0):
             short_amt = min(req.order_amount, state["cash"])
@@ -752,6 +783,9 @@ def _apply_scan(req: ScanAllRequest, rows):
                 amount=short_amt,
                 note=f"[AI順勢做空] {reason}",
             )
+            init_sl = round(min(stop_px or (price * 1.035), price * 1.035), 6)
+            init_tp = round(fb_236, 6) if (fb_236 and fb_236 < price * 0.985) else round(price * 0.96, 6)
+            state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0)
             actions_taken.append(f"做空 {sym} @ {price}")
         elif req.auto_execute and action == "sell" and pos and pos_side == "long":
             state = execute_paper_trade(
@@ -831,13 +865,31 @@ def _handle_ws_tick(sym: str, price: float):
     should_trigger = False
     if pos and pos.get("qty", 0) > 0:
         avg_p = float(pos.get("avg_price") or 0)
+        dyn_sl = pos.get("sl_price")
+        dyn_tp = pos.get("tp_price")
+        peak_pnl = float(pos.get("peak_pnl_pct") or 0.0)
         if pos_side == "short":
             pnl_pct = ((avg_p - price) / avg_p * 100) if avg_p > 0 else 0.0
-            if (fb_236 and price <= fb_236) or (fb_786 and price > fb_786 * 1.005) or pnl_pct >= 4.0 or pnl_pct <= -3.5:
+            if (
+                (dyn_tp and price <= dyn_tp)
+                or (dyn_sl and price >= dyn_sl)
+                or (fb_236 and price <= fb_236 and pnl_pct >= 1.2)
+                or (fb_786 and price > fb_786 * 1.005)
+                or (peak_pnl >= 2.8 and pnl_pct <= peak_pnl - 1.0)
+                or pnl_pct >= 4.0
+                or pnl_pct <= -3.5
+            ):
                 should_trigger = True
         else:
             pnl_pct = ((price - avg_p) / avg_p * 100) if avg_p > 0 else 0.0
-            if (fib_236 and price >= fib_236) or (fib_786 and price < fib_786 * 0.995) or pnl_pct <= -4.5:
+            if (
+                (dyn_tp and price >= dyn_tp)
+                or (dyn_sl and price <= dyn_sl)
+                or (fib_236 and price >= fib_236 and pnl_pct >= 1.2)
+                or (fib_786 and price < fib_786 * 0.995)
+                or (peak_pnl >= 2.8 and pnl_pct <= peak_pnl - 1.0)
+                or pnl_pct <= -4.0
+            ):
                 should_trigger = True
     else:
         if state.get("cash", 0) >= min(float(AUTO_CFG["order_amount"]), 200.0):
@@ -901,10 +953,19 @@ def _crypto_ws_loop():
 
 
 def _auto_loop(kind: str):
-    watch = [w for w in SCAN_WATCHLIST if (w[0] == "crypto") == (kind == "crypto")]
+    base_watch = [w for w in SCAN_WATCHLIST if (w[0] == "crypto") == (kind == "crypto")]
     while not _AUTO_STOP.is_set():
         if AUTO_CFG["enabled"]:
             try:
+                # Always include currently held positions of this market so SL/TP never misses a held asset
+                st_now = load_state()
+                watch = list(base_watch)
+                seen = {w[1] for w in watch}
+                for sym, p in (st_now.get("positions") or {}).items():
+                    pm = p.get("market") or ("crypto" if sym.endswith("USDT") else "us")
+                    if (pm == "crypto") == (kind == "crypto") and sym not in seen:
+                        watch.append((pm, sym, sym.replace("USDT", "")))
+                        seen.add(sym)
                 res = _run_scan(
                     ScanAllRequest(
                         auto_execute=True,
@@ -972,6 +1033,97 @@ def _live_news_loop():
         _AUTO_STOP.wait(5)
 
 
+def _patrol_open_positions_once():
+    """Autonomous AI patrol: actively researches every open position and closes or tightens SL/TP."""
+    state = load_state()
+    positions = dict(state.get("positions") or {})
+    if not positions:
+        return {"reviewed": [], "actions": []}
+    reviewed = []
+    actions = []
+    for sym, pos in positions.items():
+        if not pos or float(pos.get("qty") or 0) <= 0:
+            continue
+        mkt = pos.get("market") or ("crypto" if sym.endswith("USDT") else "us")
+        row = _scan_one((mkt, sym, sym.replace("USDT", "")))
+        if row.get("error") or row.get("price") is None:
+            continue
+        price = float(row["price"])
+        avg_p = float(pos.get("avg_price") or 0)
+        pos_side = pos.get("side", "long")
+        res, err = review_open_position_ai(
+            row=row,
+            pos=pos,
+            live_headlines=LIVE_NEWS_STATE.get("headlines"),
+            fxh_text=LIVE_NEWS_STATE.get("fxh", ""),
+            trades=state.get("trades", []),
+        )
+        if not res:
+            continue
+        thought = res["thought"]
+        reviewed.append({"symbol": sym, "action": res["action"], "thought": thought, "new_sl": res["new_sl"], "new_tp": res["new_tp"]})
+        if res["action"] == "close" and AUTO_CFG["enabled"]:
+            close_side = "cover" if pos_side == "short" else "sell"
+            lbl = "平空" if pos_side == "short" else "平多"
+            try:
+                with TRADE_LOCK:
+                    cur_st = load_state()
+                    cur_pos = cur_st.get("positions", {}).get(sym)
+                    if cur_pos and float(cur_pos.get("qty") or 0) > 0:
+                        cur_st = execute_paper_trade(
+                            market=mkt,
+                            symbol=sym,
+                            side=close_side,
+                            price=price,
+                            amount=float(cur_pos["qty"]) * price,
+                            note=f"[AI自主巡檢{lbl}] {thought}",
+                        )
+                        actions.append(f"AI自主{lbl} {sym} @ {price}（{thought}）")
+                        reflect_and_learn_async(
+                            cur_st.get("trades", []),
+                            AUTO_CFG.get("ollama_model") or "qwen3.5:9b",
+                            LIVE_NEWS_STATE.get("headlines"),
+                            LIVE_NEWS_STATE.get("fxh", ""),
+                        )
+            except Exception:
+                pass
+        else:
+            # Update AI thought + tighten SL/TP (never widen stop-loss risk beyond existing SL)
+            updates: Dict[str, Any] = {
+                "ai_review": thought,
+                "ai_review_time": int(time.time()),
+            }
+            cur_sl = pos.get("sl_price")
+            if res["new_sl"]:
+                if pos_side == "short":
+                    # For short, tighter SL means LOWER price (but still above current price)
+                    if res["new_sl"] > price and (not cur_sl or res["new_sl"] < cur_sl):
+                        updates["sl_price"] = res["new_sl"]
+                else:
+                    # For long, tighter SL means HIGHER price (but still below current price)
+                    if res["new_sl"] < price and (not cur_sl or res["new_sl"] > cur_sl):
+                        updates["sl_price"] = res["new_sl"]
+            if res["new_tp"]:
+                if (pos_side == "short" and res["new_tp"] < price) or (pos_side == "long" and res["new_tp"] > price):
+                    updates["tp_price"] = res["new_tp"]
+            update_position_meta(sym, **updates)
+    if actions:
+        _record_actions(actions)
+    return {"reviewed": reviewed, "actions": actions}
+
+
+def _ai_position_patrol_loop():
+    """Every 3 minutes, autonomously research all open positions (0% local GPU load)."""
+    _AUTO_STOP.wait(20)
+    while not _AUTO_STOP.is_set():
+        if AUTO_CFG["enabled"]:
+            try:
+                _patrol_open_positions_once()
+            except Exception:
+                pass
+        _AUTO_STOP.wait(180)
+
+
 def _ai_learning_loop():
     """Continuously study live financial news + closed trades every 30 min to refine ai_memory.json (0% GPU)."""
     _AUTO_STOP.wait(45)
@@ -994,6 +1146,7 @@ def _start_auto_threads():
         threading.Thread(target=_auto_loop, args=(kind,), daemon=True, name=f"auto-{kind}").start()
     threading.Thread(target=_crypto_ws_loop, daemon=True, name="auto-crypto-ws").start()
     threading.Thread(target=_live_news_loop, daemon=True, name="auto-live-news").start()
+    threading.Thread(target=_ai_position_patrol_loop, daemon=True, name="auto-ai-patrol").start()
     threading.Thread(target=_ai_learning_loop, daemon=True, name="auto-ai-learning").start()
 
 
@@ -1055,6 +1208,11 @@ def api_ollama_models():
 @app.get("/api/ai/memory")
 def api_ai_memory():
     return load_ai_memory()
+
+
+@app.post("/api/ai/patrol_now")
+def api_ai_patrol_now():
+    return _patrol_open_positions_once()
 
 
 @app.post("/api/ai/reflect_now")

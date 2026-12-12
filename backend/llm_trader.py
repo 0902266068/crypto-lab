@@ -854,3 +854,85 @@ def ask_freellmapi_decision(
             }, ""
     except Exception as e:
         return None, f"無法連線 FreeLLMAPI ({base_url}): {e}"
+
+
+def review_open_position_ai(
+    row: Dict[str, Any],
+    pos: Dict[str, Any],
+    live_headlines: List[str] | None = None,
+    fxh_text: str = "",
+    trades: List[Dict[str, Any]] | None = None,
+) -> Tuple[Dict[str, Any] | None, str]:
+    """Autonomous AI patrol: actively research an open Long/Short position and decide hold / close / tighten SL-TP."""
+    sym = str(row.get("symbol", ""))
+    price = float(row.get("price") or 0)
+    avg_p = float(pos.get("avg_price") or 0)
+    pos_side = pos.get("side", "long")
+    is_short = (pos_side == "short")
+    pnl_pct = ((avg_p - price) / avg_p * 100.0) if (is_short and avg_p > 0) else (((price - avg_p) / avg_p * 100.0) if avg_p > 0 else 0.0)
+    peak_pnl = float(pos.get("peak_pnl_pct") or pnl_pct)
+    cur_sl = pos.get("sl_price")
+    cur_tp = pos.get("tp_price")
+    age_min = max(0, int((time.time() - int(pos.get("opened_at") or time.time())) / 60))
+
+    fib = row.get("fibonacci") or {}
+    fb = row.get("fibonacci_bounce") or {}
+    fib_txt = ", ".join(f"{k}:{v}" for k, v in (fb if is_short else fib).items()) or "無"
+    news_txt = "\n".join(f"- {h}" for h in (live_headlines or [])[:5]) or "暫無重大快訊"
+    fxh_line = fxh_text or fetch_feixiaohao_info(sym)
+    memory_rules = format_ai_memory()
+    lessons = _summarize_trade_lessons(trades or [])
+    side_cn = "空單 (Short)" if is_short else "多單 (Long)"
+
+    prompt = f"""你是具備獨立研究與主動風控意識的專業操盤 AI，正在巡檢一筆「進行中的模擬持倉」。
+請綜合技術面（4H/日線趨勢、斐波那契、K線型態、量價、RSI）、最新財經新聞情緒與你的記憶庫守則，主動評估是否需要「提早平倉（停利或提前止損）」或「繼續持有並動態調整停損/止盈價」。
+
+【持倉狀態】
+- 標的：{sym}（{row.get('market')}）｜方向：{side_cn}
+- 進場均價：{avg_p:.6f}｜目前現價：{price:.6f}
+- 目前浮動損益：{pnl_pct:+.2f}%｜持倉以來最高浮盈：{peak_pnl:+.2f}%｜已持倉：{age_min} 分鐘
+- 目前停損價 SL：{cur_sl or '尚未設定'}｜目前止盈價 TP：{cur_tp or '尚未設定'}
+
+【即時盤面與技術結構】
+- 日線趨勢：{row.get('trend_dir')}｜4H斐波關鍵位：{fib_txt}
+- 最近K線：{row.get('candle_text') or '無'} ({row.get('candle_bias')})
+- 量價分析：{row.get('vol_text') or '無'} ({row.get('vol_bias')})
+- 反轉訊號：看跌({row.get('bear_txt') or '無'}) / 123多頭({row.get('r123_bull')})
+- RSI14：{row.get('rsi14')}
+
+【市場情緒與財經快訊】
+{fxh_line}
+{news_txt}
+
+{memory_rules}
+
+【歷史教訓】
+{lessons}
+
+【決策原則】
+1. 若已獲利 >= +1.5% 且出現反向動能/反轉K線/新聞利空(多單)或利多(空單)，可主動選擇 "close" 落袋為安，或將 new_sl 移至保本價以上鎖住利潤。
+2. 若持倉虧損且原本進場邏輯已明顯破壞（例如空單遇到帶量長陽突破壓力、多單遇到帶量長陰破支撐），可主動選擇 "close" 提前止損，不必死等到最大虧損。
+3. 若原本趨勢邏輯仍成立、僅為正常區間震盪（尤其虧損很小且未破關鍵斐波位），應選擇 "hold" 避免被洗盤，並可給出更精準的 new_sl / new_tp 數值。
+4. 禁止在微幅波動（-0.8% ~ +0.8%）內頻繁無理由平倉虧手續費。
+
+請嚴格只回傳 JSON：
+{{"action": "hold" 或 "close", "new_sl": 數字或null, "new_tp": 數字或null, "thought": "35字內繁體中文研究結論（說明為何續抱或為何平倉）"}}"""
+
+    d, err, used = freellm_chat_json(prompt, "auto:fast", timeout=22.0)
+    if d is None:
+        return None, err
+    act = str(d.get("action", "hold")).strip().lower()
+    if act not in ("hold", "close"):
+        act = "hold"
+    def _opt_float(v):
+        try:
+            return round(float(v), 6) if v is not None and float(v) > 0 else None
+        except (TypeError, ValueError):
+            return None
+    return {
+        "action": act,
+        "new_sl": _opt_float(d.get("new_sl")),
+        "new_tp": _opt_float(d.get("new_tp")),
+        "thought": str(d.get("thought", "持續觀察中"))[:80],
+        "model": f"FreeLLM:{used}",
+    }, ""

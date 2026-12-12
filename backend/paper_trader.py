@@ -152,6 +152,21 @@ def _execute_paper_trade_unlocked(
     return state
 
 
+def update_position_meta(symbol: str, **kwargs) -> Dict[str, Any]:
+    """Thread-safe update of dynamic SL/TP, peak PnL, or autonomous AI review notes on an open position."""
+    with TRADE_LOCK:
+        state = load_state()
+        pos = state.get("positions", {}).get(symbol)
+        if not pos:
+            return state
+        for k, v in kwargs.items():
+            if v is not None:
+                pos[k] = v
+        state["positions"][symbol] = pos
+        save_state(state)
+        return state
+
+
 def update_trade_note(trade_id: str, note: str) -> Dict[str, Any]:
     state = load_state()
     for t in state["trades"]:

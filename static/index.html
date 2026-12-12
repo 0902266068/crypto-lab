@@ -306,6 +306,33 @@
     </div>
   </div>
 
+  <!-- 20-Year Historical Review Knowledge Base & Learning Status -->
+  <div style="max-width:1680px; margin:0 auto; padding:0 20px 24px;">
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">📚 近 20 年美股與虛擬貨幣重大事件資料庫 ＆ 本地 AI 學習進度</span>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button class="ghost active" id="hist-tab-all" onclick="filterHistoryKB('all')">全部事件</button>
+          <button class="ghost" id="hist-tab-us" onclick="filterHistoryKB('us')">美股 20 年</button>
+          <button class="ghost" id="hist-tab-crypto" onclick="filterHistoryKB('crypto')">虛擬貨幣</button>
+        </div>
+      </div>
+      <div id="hist-learning-bar" style="font-size:12px; color:#fbbf24; background:rgba(30,41,59,0.65); border:1px solid var(--border); border-radius:6px; padding:8px 10px; margin-bottom:10px;">
+        載入 20 年歷史學習資料庫與模型進度中...
+      </div>
+      <div id="hist-benchmarks" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:8px; margin-bottom:10px;"></div>
+      <div id="hist-quant" style="font-size:12px; color:#cbd5e1; background:rgba(15,23,42,0.5); border-radius:6px; padding:8px 10px; margin-bottom:10px; line-height:1.6;"></div>
+      <div class="table-scroll" style="max-height:360px;">
+        <table>
+          <thead>
+            <tr><th>市場</th><th>時期</th><th>重大事件</th><th>漲跌幅</th><th>為何漲 / 為何跌（歸因）</th><th>AI 實戰操盤範例</th></tr>
+          </thead>
+          <tbody id="hist-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <script>
     let currentMarket = "crypto";
     let currentSymbol = "BTCUSDT";
@@ -1051,11 +1078,66 @@
     }, 10000);
 
     // Init
+    let _histKBData = null;
+    let _histFilter = "all";
+    function filterHistoryKB(mkt) {
+      _histFilter = mkt;
+      ["all", "us", "crypto"].forEach(k => {
+        const el = document.getElementById(`hist-tab-${k}`);
+        if (el) el.classList.toggle("active", k === mkt);
+      });
+      renderHistoryKB();
+    }
+    function renderHistoryKB() {
+      if (!_histKBData) return;
+      const kb = _histKBData.kb || {};
+      const ls = _histKBData.learning_status || {};
+      const syncTs = ls.local_model_synced_at
+        ? new Date(ls.local_model_synced_at * 1000).toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })
+        : "同步中";
+      document.getElementById("hist-learning-bar").innerHTML =
+        `🧠 <b>學習狀態：</b>本地模型 <b>${ls.local_model}</b> 已燒錄 <b>${ls.events_count || 0}</b> 筆 20 年重大事件範例 ＋ <b>${ls.rules_count || 0}</b> 條實戰守則 ＋ <b>${ls.knowledge_count || 0}</b> 條財經筆記｜累積訓練樣本 <b>${ls.training_samples || 0}</b> 筆｜自動複盤 <b>${ls.reviews_count || 0}</b> 次｜上次模型燒錄：${syncTs}`;
+      document.getElementById("hist-benchmarks").innerHTML = (kb.benchmarks_20y || []).map(b => `
+        <div class="kpi" style="text-align:left; padding:8px 10px;">
+          <div class="kpi-label">${b.asset}（${b.period}）</div>
+          <div style="font-size:13px; font-weight:700; color:#4ade80; margin-top:2px;">總報酬 ${b.total_return}｜年化 ${b.cagr}</div>
+          <div style="font-size:11px; color:#f87171;">最大回撤 ${b.max_drawdown}｜年化波動 ${b.ann_vol}</div>
+        </div>
+      `).join("");
+      document.getElementById("hist-quant").innerHTML =
+        `<div style="font-weight:700; color:#38bdf8; margin-bottom:4px;">📊 20 年實證數據鐵律與漲跌核心歸因</div>` +
+        (kb.quant_studies || []).map(q => `<div>• ${q}</div>`).join("");
+      const evs = (kb.events || []).filter(e => _histFilter === "all" || e.market === _histFilter);
+      document.getElementById("hist-tbody").innerHTML = evs.map(e => {
+        const mTag = e.market === "us" ? "美股" : "幣圈";
+        const dirCls = e.direction.includes("漲") ? "badge-buy" : e.direction.includes("跌") ? "badge-sell" : "";
+        return `
+          <tr>
+            <td><span class="badge ${dirCls}" style="${!dirCls ? 'background:#334155;' : ''}">${mTag}｜${e.direction}</span></td>
+            <td style="white-space:nowrap;">${e.period}</td>
+            <td><b>${e.title}</b></td>
+            <td style="font-size:11.5px; color:#fbbf24;">${e.magnitude}</td>
+            <td style="font-size:11.5px; line-height:1.5;">${e.why_moved}<div style="color:#94a3b8; margin-top:2px;">訊號：${e.data_signal}</div></td>
+            <td style="font-size:11.5px; color:#7dd3fc; line-height:1.5;">${e.trading_example}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+    async function loadHistoryKB() {
+      try {
+        const res = await fetch("/api/ai/history_kb");
+        _histKBData = await res.json();
+        renderHistoryKB();
+      } catch (_) {}
+    }
+
     renderQuickSymbols("crypto");
     loadSymbolList("crypto");
     loadOHLCV();
     loadPaper();
     scanAllMarkets(false);
+    loadHistoryKB();
+    setInterval(loadHistoryKB, 60000);
   </script>
 </body>
 </html>

@@ -12,6 +12,7 @@ import httpx
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 MEMORY_FILE = Path(__file__).resolve().parent.parent / "data" / "ai_memory.json"
 TRAINING_DATASET_FILE = Path(__file__).resolve().parent.parent / "data" / "training_dataset.jsonl"
+HISTORY_KB_FILE = Path(__file__).resolve().parent.parent / "data" / "history_20y_kb.json"
 LOCAL_TRADER_MODEL = "crypto-trader-ai:latest"
 BASE_OLLAMA_MODEL = "qwen3.5:9b"
 _MEMORY_LOCK = threading.Lock()
@@ -184,12 +185,63 @@ def _append_training_sample(trades: List[Dict[str, Any]], rules: List[str], know
         return 0
 
 
+def load_history_kb() -> Dict[str, Any]:
+    if not HISTORY_KB_FILE.exists():
+        return {"coverage": "", "benchmarks_20y": [], "quant_studies": [], "core_drivers": [], "events": []}
+    try:
+        return json.loads(HISTORY_KB_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"coverage": "", "benchmarks_20y": [], "quant_studies": [], "core_drivers": [], "events": []}
+
+
+def ingest_history_kb_into_training() -> int:
+    """Idempotently export all 20-year historical events as structured training examples in training_dataset.jsonl."""
+    kb = load_history_kb()
+    events = kb.get("events") or []
+    if not events:
+        return 0
+    TRAINING_DATASET_FILE.parent.mkdir(parents=True, exist_ok=True)
+    existing_keys = set()
+    total = 0
+    if TRAINING_DATASET_FILE.exists():
+        for line in TRAINING_DATASET_FILE.read_text(encoding="utf-8").splitlines():
+            total += 1
+            try:
+                obj = json.loads(line)
+                if obj.get("history_event_key"):
+                    existing_keys.add(obj["history_event_key"])
+            except Exception:
+                pass
+    added = 0
+    with TRAINING_DATASET_FILE.open("a", encoding="utf-8") as f:
+        for ev in events:
+            key = f"{ev.get('period')}|{ev.get('title')}"
+            if key in existing_keys:
+                continue
+            rec = {
+                "time": int(time.time()),
+                "type": "history_20y_case",
+                "history_event_key": key,
+                "market": ev.get("market"),
+                "period": ev.get("period"),
+                "title": ev.get("title"),
+                "direction": ev.get("direction"),
+                "magnitude": ev.get("magnitude"),
+                "why_moved": ev.get("why_moved"),
+                "data_signal": ev.get("data_signal"),
+                "trading_example": ev.get("trading_example"),
+            }
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            added += 1
+    return total + added
+
+
 def sync_local_ollama_trader_model(
     mem: Dict[str, Any],
     base_model: str = BASE_OLLAMA_MODEL,
     target_model: str = LOCAL_TRADER_MODEL,
 ) -> Tuple[bool, str]:
-    """Compile/update the dedicated local Ollama model (crypto-trader-ai:latest) with all learned rules & knowledge.
+    """Compile/update the dedicated local Ollama model (crypto-trader-ai:latest) with all learned rules, knowledge & 20y history.
     Shares base GGUF weights (zero extra disk, ~0.5s build, safe num_ctx=4096 for RTX 3080).
     """
     env = load_env()
@@ -198,9 +250,25 @@ def sync_local_ollama_trader_model(
     if use_base == target_model or use_base == "crypto-trader-ai":
         use_base = BASE_OLLAMA_MODEL
 
+    kb = load_history_kb()
     rules_txt = "\n".join(f"{i+1}. {r}" for i, r in enumerate((mem.get("rules") or [])[:10]))
     know_txt = "\n".join(f"- {k}" for k in (mem.get("knowledge") or [])[:8])
-    system_prompt = f"""你是專屬的本地順勢多空雙向操盤 AI（{target_model}），精通《自然交易法》、4H/日線斐波那契（0.236/0.382/0.5/0.618/0.786 與擴展 1.13/1.272/1.414/1.618）、123 反轉法則、量價分析、以損定倉（1R=2%）與自主移動停利。
+    drivers_txt = "\n".join(f"- {d}" for d in (kb.get("core_drivers") or [])[:4])
+    quant_txt = "\n".join(f"- {q}" for q in (kb.get("quant_studies") or [])[:3])
+    ev_examples = "\n".join(
+        f"- [{ev.get('period')} {ev.get('title')}] {ev.get('magnitude')}｜{ev.get('trading_example')}"
+        for ev in (kb.get("events") or [])[:10]
+    )
+    system_prompt = f"""你是專屬的本地順勢多空雙向操盤 AI（{target_model}），精通《自然交易法》、4H/日線斐波那契（0.236/0.382/0.5/0.618/0.786 與擴展 1.13/1.272/1.414/1.618）、123 反轉法則、量價分析、以損定倉（1R=2%）與自主移動停利，並已內化近 20 年（2006-2026）美股與虛擬貨幣重大牛熊週期資料庫。
+
+【近 20 年漲跌核心歸因】
+{drivers_txt}
+
+【近 20 年實證數據鐵律】
+{quant_txt}
+
+【歷史重大事件操盤範例】
+{ev_examples}
 
 【已內化之實戰操盤守則】
 {rules_txt}
@@ -208,7 +276,7 @@ def sync_local_ollama_trader_model(
 【已內化之財經知識與操作手法】
 {know_txt}
 
-你必須嚴格遵守上述所有守則與知識進行風控審核、持倉巡檢與複盤進化，並依要求回傳精準繁體中文 JSON。"""
+你必須嚴格遵守上述所有 20 年歷史教訓、守則與知識進行風控審核、持倉巡檢與複盤進化，並依要求回傳精準繁體中文 JSON。"""
 
     try:
         with httpx.Client(timeout=30.0) as client:

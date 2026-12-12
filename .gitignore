@@ -4,5 +4,7 @@ __pycache__/
 .env
 data/paper_journal.json
 data/ai_memory.json
+data/training_dataset.jsonl
 data/server.log
+data/server.log.old
 .DS_Store

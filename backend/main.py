@@ -16,7 +16,7 @@ from backend.paper_trader import load_state, reset_account, execute_paper_trade,
 from backend.llm_trader import (
     fetch_market_news, ask_freellmapi_decision, evaluate_news_credibility_fallback,
     ask_ollama_gate, load_ai_memory, reflect_on_trades, reflect_and_learn_async,
-    review_open_position_ai,
+    review_open_position_ai, load_history_kb,
 )
 
 _AUTO_STOP = threading.Event()
@@ -1310,6 +1310,24 @@ def api_ollama_models():
 @app.get("/api/ai/memory")
 def api_ai_memory():
     return load_ai_memory()
+
+
+@app.get("/api/ai/history_kb")
+def api_ai_history_kb():
+    kb = load_history_kb()
+    mem = load_ai_memory()
+    return {
+        "kb": kb,
+        "learning_status": {
+            "local_model": mem.get("local_model") or "crypto-trader-ai:latest",
+            "local_model_synced_at": mem.get("local_model_synced_at"),
+            "training_samples": mem.get("training_samples") or 0,
+            "rules_count": len(mem.get("rules") or []),
+            "knowledge_count": len(mem.get("knowledge") or []),
+            "reviews_count": len(mem.get("reviews") or []),
+            "events_count": len(kb.get("events") or []),
+        },
+    }
 
 
 @app.post("/api/ai/patrol_now")

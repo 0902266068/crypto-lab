@@ -545,6 +545,7 @@ def _scan_one(item):
         candle = s.get("candle") or {}
         vp = s.get("volume_price") or {}
         r123 = s.get("reversal_123") or {}
+        chip = s.get("chip") or {}
         win60 = df.tail(60)
         lo60 = float(win60["low"].min()) if not win60.empty else 0.0
         hi60 = float(win60["high"].max()) if not win60.empty else 0.0
@@ -567,6 +568,10 @@ def _scan_one(item):
             "candle_text": candle.get("text", ""),
             "vol_bias": vp.get("bias", "neutral"),
             "vol_text": vp.get("text", ""),
+            "chip_bias": chip.get("bias", "neutral"),
+            "chip_text": chip.get("text", ""),
+            "chip_poc": chip.get("poc"),
+            "chip_profit_pct": chip.get("profit_ratio_pct"),
             "r123_bear": bool(r123.get("bearish")),
             "r123_bull": bool(r123.get("bullish")),
             "range_pct": round(range_pct, 2),
@@ -1326,6 +1331,8 @@ def api_ai_history_kb():
             "knowledge_count": len(mem.get("knowledge") or []),
             "reviews_count": len(mem.get("reviews") or []),
             "events_count": len(kb.get("events") or []),
+            "cycles_count": len(kb.get("macro_cycles") or []),
+            "pillars_count": len(kb.get("math_trading_pillars") or []),
         },
     }
 

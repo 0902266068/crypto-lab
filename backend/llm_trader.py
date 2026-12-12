@@ -195,10 +195,12 @@ def load_history_kb() -> Dict[str, Any]:
 
 
 def ingest_history_kb_into_training() -> int:
-    """Idempotently export all 20-year historical events as structured training examples in training_dataset.jsonl."""
+    """Idempotently export all 20y events, macro cycles & 4 math trading pillars into training_dataset.jsonl."""
     kb = load_history_kb()
     events = kb.get("events") or []
-    if not events:
+    cycles = kb.get("macro_cycles") or []
+    pillars = kb.get("math_trading_pillars") or []
+    if not (events or cycles or pillars):
         return 0
     TRAINING_DATASET_FILE.parent.mkdir(parents=True, exist_ok=True)
     existing_keys = set()
@@ -233,6 +235,36 @@ def ingest_history_kb_into_training() -> int:
             }
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             added += 1
+        for cy in cycles:
+            key = f"cycle|{cy.get('name')}"
+            if key in existing_keys:
+                continue
+            rec = {
+                "time": int(time.time()),
+                "type": "macro_cycle_law",
+                "history_event_key": key,
+                "name": cy.get("name"),
+                "span": cy.get("span"),
+                "mechanism": cy.get("mechanism"),
+                "ai_rule": cy.get("ai_rule"),
+            }
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            added += 1
+        for pl in pillars:
+            key = f"math_pillar|{pl.get('pillar')}"
+            if key in existing_keys:
+                continue
+            rec = {
+                "time": int(time.time()),
+                "type": "math_trading_pillar",
+                "history_event_key": key,
+                "pillar": pl.get("pillar"),
+                "math_core": pl.get("math_core"),
+                "execution_essence": pl.get("execution_essence"),
+                "quant_proof": pl.get("quant_proof"),
+            }
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            added += 1
     return total + added
 
 
@@ -241,7 +273,7 @@ def sync_local_ollama_trader_model(
     base_model: str = BASE_OLLAMA_MODEL,
     target_model: str = LOCAL_TRADER_MODEL,
 ) -> Tuple[bool, str]:
-    """Compile/update the dedicated local Ollama model (crypto-trader-ai:latest) with all learned rules, knowledge & 20y history.
+    """Compile/update the dedicated local Ollama model (crypto-trader-ai:latest) with all rules, knowledge, 20y history, macro cycles & 4 math pillars.
     Shares base GGUF weights (zero extra disk, ~0.5s build, safe num_ctx=4096 for RTX 3080).
     """
     env = load_env()
@@ -254,29 +286,41 @@ def sync_local_ollama_trader_model(
     rules_txt = "\n".join(f"{i+1}. {r}" for i, r in enumerate((mem.get("rules") or [])[:10]))
     know_txt = "\n".join(f"- {k}" for k in (mem.get("knowledge") or [])[:8])
     drivers_txt = "\n".join(f"- {d}" for d in (kb.get("core_drivers") or [])[:4])
-    quant_txt = "\n".join(f"- {q}" for q in (kb.get("quant_studies") or [])[:3])
+    quant_txt = "\n".join(f"- {q}" for q in (kb.get("quant_studies") or [])[:5])
+    cycles_txt = "\n".join(
+        f"- {c.get('name')} ({c.get('span')})：{c.get('ai_rule')}"
+        for c in (kb.get("macro_cycles") or [])[:5]
+    )
+    pillars_txt = "\n".join(
+        f"- {p.get('pillar')}：{p.get('execution_essence')}"
+        for p in (kb.get("math_trading_pillars") or [])[:4]
+    )
     ev_examples = "\n".join(
         f"- [{ev.get('period')} {ev.get('title')}] {ev.get('magnitude')}｜{ev.get('trading_example')}"
-        for ev in (kb.get("events") or [])[:10]
+        for ev in (kb.get("events") or [])[:8]
     )
-    system_prompt = f"""你是專屬的本地順勢多空雙向操盤 AI（{target_model}），精通《自然交易法》、4H/日線斐波那契（0.236/0.382/0.5/0.618/0.786 與擴展 1.13/1.272/1.414/1.618）、123 反轉法則、量價分析、以損定倉（1R=2%）與自主移動停利，並已內化近 20 年（2006-2026）美股與虛擬貨幣重大牛熊週期資料庫。
+    system_prompt = f"""你是專屬的本地順勢多空雙向操盤 AI（{target_model}），具備量化數學家與數據分析師思維，完整內化《百年經濟週期與美林時鐘》、《自然交易理論》、《斐波那契黃金比例 (0.618/0.786/1.13~1.618)》、《123 反轉法則與 2B 假突破》、《籌碼分析 (Volume Profile / POC 成本線 / 獲利盤與套牢盤)》、《分數凱利與 1R=2% 風險控管》以及《近 20 年美股與幣圈重大事件資料庫》。
 
-【近 20 年漲跌核心歸因】
-{drivers_txt}
+【百年經濟週期與美林時鐘輪動】
+{cycles_txt}
+
+【四大操盤數學奧義（自然/斐波/123/籌碼）】
+{pillars_txt}
 
 【近 20 年實證數據鐵律】
 {quant_txt}
 
-【歷史重大事件操盤範例】
+【近 20 年漲跌歸因與經典事件範例】
+{drivers_txt}
 {ev_examples}
 
-【已內化之實戰操盤守則】
+【已內化之最新實戰操盤守則】
 {rules_txt}
 
 【已內化之財經知識與操作手法】
 {know_txt}
 
-你必須嚴格遵守上述所有 20 年歷史教訓、守則與知識進行風控審核、持倉巡檢與複盤進化，並依要求回傳精準繁體中文 JSON。"""
+你必須嚴格結合即時 POC 籌碼位置、斐波那契回撤與 123 結構進行風控審核、持倉巡檢與複盤進化，並依要求回傳精準繁體中文 JSON。"""
 
     try:
         with httpx.Client(timeout=30.0) as client:
@@ -711,6 +755,7 @@ def ask_ollama_gate(
 日線趨勢：{row.get('trend_dir')}
 最近已收線K線：{row.get('candle_text') or '無'}
 價量分析：{row.get('vol_text') or '無'}
+籌碼分佈(POC/套牢盤)：{row.get('chip_text') or '無'}
 看跌反轉訊號：{row.get('bear_txt') or '無'}
 RSI：{row.get('rsi14')}
 
@@ -1078,6 +1123,7 @@ def review_open_position_ai(
 - 日線趨勢：{row.get('trend_dir')}｜4H斐波關鍵位：{fib_txt}
 - 最近K線：{row.get('candle_text') or '無'} ({row.get('candle_bias')})
 - 量價分析：{row.get('vol_text') or '無'} ({row.get('vol_bias')})
+- 籌碼分佈(POC/套牢盤)：{row.get('chip_text') or '無'} ({row.get('chip_bias')})
 - 反轉訊號：看跌({row.get('bear_txt') or '無'}) / 123多頭({row.get('r123_bull')})
 - RSI14：{row.get('rsi14')}
 

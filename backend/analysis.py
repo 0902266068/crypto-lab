@@ -152,6 +152,10 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
     else:
         bias = "震盪中性"
 
+    chip = analyze_chip_distribution(df)
+    if chip.get("text"):
+        signals.append(chip["text"])
+
     return {
         "price": round(price, 10),
         "change_pct": round(change_pct, 2),
@@ -169,8 +173,82 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
         "trend": detect_trend(df),
         "volume_price": analyze_volume_price(df),
         "reversal_123": detect_123_reversal(df),
+        "chip": chip,
         "bias": bias,
         "signals": signals,
+    }
+
+
+def analyze_chip_distribution(df: pd.DataFrame, lookback: int = 60, bins: int = 24) -> Dict[str, Any]:
+    """Volume-Profile / Chip Distribution math:
+    Computes POC (Point of Control), 70% Value Area (VAL~VAH), Profit Chip Ratio (%),
+    Overhead Trapped Ratio (%), and Chip Concentration (%).
+    """
+    if df is None or len(df) < 15:
+        return {"poc": None, "vah": None, "val": None, "profit_ratio_pct": None, "concentration_pct": None, "bias": "neutral", "text": ""}
+    win = df.tail(min(len(df), lookback))
+    hi = float(win["high"].max())
+    lo = float(win["low"].min())
+    cur = float(win["close"].iloc[-1])
+    if hi <= lo or cur <= 0:
+        return {"poc": None, "vah": None, "val": None, "profit_ratio_pct": None, "concentration_pct": None, "bias": "neutral", "text": ""}
+
+    edges = np.linspace(lo, hi, bins + 1)
+    centers = (edges[:-1] + edges[1:]) / 2.0
+    # Typical price * volume distribution across histogram bins
+    tp = ((win["high"] + win["low"] + win["close"]) / 3.0).values
+    vols = np.maximum(win["volume"].fillna(0).values.astype(float), 0.0)
+    total_vol = float(np.sum(vols))
+    if total_vol <= 0:
+        return {"poc": None, "vah": None, "val": None, "profit_ratio_pct": None, "concentration_pct": None, "bias": "neutral", "text": ""}
+
+    idx = np.clip(np.digitize(tp, edges) - 1, 0, bins - 1)
+    hist = np.bincount(idx, weights=vols, minlength=bins)
+    poc_idx = int(np.argmax(hist))
+    poc = float(centers[poc_idx])
+
+    # Expand Value Area around POC until covering >= 70% of volume
+    va_lo, va_hi = poc_idx, poc_idx
+    acc = float(hist[poc_idx])
+    target = total_vol * 0.70
+    while acc < target and (va_lo > 0 or va_hi < bins - 1):
+        left_v = float(hist[va_lo - 1]) if va_lo > 0 else -1.0
+        right_v = float(hist[va_hi + 1]) if va_hi < bins - 1 else -1.0
+        if right_v >= left_v:
+            va_hi += 1
+            acc += max(right_v, 0.0)
+        else:
+            va_lo -= 1
+            acc += max(left_v, 0.0)
+    val_px = float(edges[va_lo])
+    vah_px = float(edges[va_hi + 1])
+
+    # Profit chip ratio: % of volume traded below current price (trapped overhead = 100 - profit_ratio)
+    profit_vol = float(np.sum(hist[centers <= cur]))
+    profit_pct = round(profit_vol / total_vol * 100.0, 1)
+    trapped_pct = round(100.0 - profit_pct, 1)
+    conc_pct = round((vah_px - val_px) / poc * 100.0, 1) if poc > 0 else 0.0
+
+    if cur >= poc and profit_pct >= 55:
+        bias = "bullish"
+        zone_txt = f"價格站上籌碼密集成本線 POC({poc:.4f})上方，獲利籌碼 {profit_pct}%（下方支撐強）"
+    elif cur < poc and trapped_pct >= 55:
+        bias = "bearish"
+        zone_txt = f"價格位於籌碼成本線 POC({poc:.4f})下方，上方套牢盤 {trapped_pct}%（反彈解套賣壓重）"
+    else:
+        bias = "neutral"
+        zone_txt = f"價格貼近籌碼核心 POC({poc:.4f})震盪，獲利籌碼 {profit_pct}% / 套牢 {trapped_pct}%"
+
+    conc_txt = f"｜70%價值區 {val_px:.4f}~{vah_px:.4f}（籌碼集中度寬幅 {conc_pct}%）"
+    return {
+        "poc": round(poc, 10),
+        "val": round(val_px, 10),
+        "vah": round(vah_px, 10),
+        "profit_ratio_pct": profit_pct,
+        "trapped_ratio_pct": trapped_pct,
+        "concentration_pct": conc_pct,
+        "bias": bias,
+        "text": f"籌碼分析：{zone_txt}{conc_txt}",
     }
 
 

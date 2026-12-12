@@ -310,11 +310,13 @@
   <div style="max-width:1680px; margin:0 auto; padding:0 20px 24px;">
     <div class="card">
       <div class="card-header">
-        <span class="card-title">📚 近 20 年美股與虛擬貨幣重大事件資料庫 ＆ 本地 AI 學習進度</span>
-        <div style="display:flex; gap:6px; align-items:center;">
+        <span class="card-title">📚 百年週期・20年重大事件・數學操盤奧義資料庫 ＆ 本地 AI 學習進度</span>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
           <button class="ghost active" id="hist-tab-all" onclick="filterHistoryKB('all')">全部事件</button>
           <button class="ghost" id="hist-tab-us" onclick="filterHistoryKB('us')">美股 20 年</button>
           <button class="ghost" id="hist-tab-crypto" onclick="filterHistoryKB('crypto')">虛擬貨幣</button>
+          <button class="ghost" id="hist-tab-cycles" onclick="filterHistoryKB('cycles')">🌐 百年週期與美林時鐘</button>
+          <button class="ghost" id="hist-tab-math" onclick="filterHistoryKB('math')">📐 數學奧義(123/自然/斐波/籌碼)</button>
         </div>
       </div>
       <div id="hist-learning-bar" style="font-size:12px; color:#fbbf24; background:rgba(30,41,59,0.65); border:1px solid var(--border); border-radius:6px; padding:8px 10px; margin-bottom:10px;">
@@ -322,7 +324,8 @@
       </div>
       <div id="hist-benchmarks" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:8px; margin-bottom:10px;"></div>
       <div id="hist-quant" style="font-size:12px; color:#cbd5e1; background:rgba(15,23,42,0.5); border-radius:6px; padding:8px 10px; margin-bottom:10px; line-height:1.6;"></div>
-      <div class="table-scroll" style="max-height:360px;">
+      <div id="hist-extra-cards" style="display:none; margin-bottom:10px;"></div>
+      <div class="table-scroll" id="hist-table-wrap" style="max-height:360px;">
         <table>
           <thead>
             <tr><th>市場</th><th>時期</th><th>重大事件</th><th>漲跌幅</th><th>為何漲 / 為何跌（歸因）</th><th>AI 實戰操盤範例</th></tr>
@@ -1082,7 +1085,7 @@
     let _histFilter = "all";
     function filterHistoryKB(mkt) {
       _histFilter = mkt;
-      ["all", "us", "crypto"].forEach(k => {
+      ["all", "us", "crypto", "cycles", "math"].forEach(k => {
         const el = document.getElementById(`hist-tab-${k}`);
         if (el) el.classList.toggle("active", k === mkt);
       });
@@ -1096,7 +1099,7 @@
         ? new Date(ls.local_model_synced_at * 1000).toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })
         : "同步中";
       document.getElementById("hist-learning-bar").innerHTML =
-        `🧠 <b>學習狀態：</b>本地模型 <b>${ls.local_model}</b> 已燒錄 <b>${ls.events_count || 0}</b> 筆 20 年重大事件範例 ＋ <b>${ls.rules_count || 0}</b> 條實戰守則 ＋ <b>${ls.knowledge_count || 0}</b> 條財經筆記｜累積訓練樣本 <b>${ls.training_samples || 0}</b> 筆｜自動複盤 <b>${ls.reviews_count || 0}</b> 次｜上次模型燒錄：${syncTs}`;
+        `🧠 <b>學習狀態：</b>本地模型 <b>${ls.local_model}</b> 已燒錄 <b>${ls.cycles_count || 5}</b> 套百年週期 ＋ <b>${ls.pillars_count || 4}</b> 大數學奧義(123/自然/斐波/籌碼POC) ＋ <b>${ls.events_count || 0}</b> 筆 20 年事件範例 ＋ <b>${ls.rules_count || 0}</b> 條實戰守則｜累積訓練樣本 <b>${ls.training_samples || 0}</b> 筆｜上次燒錄：${syncTs}`;
       document.getElementById("hist-benchmarks").innerHTML = (kb.benchmarks_20y || []).map(b => `
         <div class="kpi" style="text-align:left; padding:8px 10px;">
           <div class="kpi-label">${b.asset}（${b.period}）</div>
@@ -1105,8 +1108,42 @@
         </div>
       `).join("");
       document.getElementById("hist-quant").innerHTML =
-        `<div style="font-weight:700; color:#38bdf8; margin-bottom:4px;">📊 20 年實證數據鐵律與漲跌核心歸因</div>` +
+        `<div style="font-weight:700; color:#38bdf8; margin-bottom:4px;">📊 實證量化鐵律（VIX 極值・BTC 20週均線・籌碼 POC 成本線・順勢斐波凱利實證）</div>` +
         (kb.quant_studies || []).map(q => `<div>• ${q}</div>`).join("");
+
+      const extraEl = document.getElementById("hist-extra-cards");
+      const tblWrap = document.getElementById("hist-table-wrap");
+      if (_histFilter === "cycles") {
+        tblWrap.style.display = "none";
+        extraEl.style.display = "grid";
+        extraEl.style.gridTemplateColumns = "repeat(auto-fit, minmax(300px, 1fr))";
+        extraEl.style.gap = "10px";
+        extraEl.innerHTML = (kb.macro_cycles || []).map(c => `
+          <div style="background:rgba(30,41,59,0.65); border:1px solid var(--border); border-radius:8px; padding:10px; font-size:12px; line-height:1.6;">
+            <div style="font-weight:700; color:#fbbf24;">${c.name} <span style="color:#94a3b8; font-weight:400;">(${c.span})</span></div>
+            <div style="margin-top:4px; color:#e2e8f0;">${c.mechanism}</div>
+            <div style="margin-top:5px; color:#4ade80;">🤖 AI 實戰鐵律：${c.ai_rule}</div>
+          </div>
+        `).join("");
+        return;
+      }
+      if (_histFilter === "math") {
+        tblWrap.style.display = "none";
+        extraEl.style.display = "grid";
+        extraEl.style.gridTemplateColumns = "repeat(auto-fit, minmax(360px, 1fr))";
+        extraEl.style.gap = "10px";
+        extraEl.innerHTML = (kb.math_trading_pillars || []).map(p => `
+          <div style="background:rgba(30,41,59,0.65); border:1px solid #38bdf8; border-radius:8px; padding:10px; font-size:12px; line-height:1.6;">
+            <div style="font-weight:700; color:#38bdf8; font-size:13px;">${p.pillar}</div>
+            <div style="margin-top:4px; color:#f1f5f9;"><b>📐 數學核心：</b>${p.math_core}</div>
+            <div style="margin-top:4px; color:#fde047;"><b>⚔️ 操盤奧義：</b>${p.execution_essence}</div>
+            <div style="margin-top:4px; color:#4ade80;"><b>📊 數據實證：</b>${p.quant_proof}</div>
+          </div>
+        `).join("");
+        return;
+      }
+      extraEl.style.display = "none";
+      tblWrap.style.display = "block";
       const evs = (kb.events || []).filter(e => _histFilter === "all" || e.market === _histFilter);
       document.getElementById("hist-tbody").innerHTML = evs.map(e => {
         const mTag = e.market === "us" ? "美股" : "幣圈";

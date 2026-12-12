@@ -595,6 +595,70 @@ def api_ai_scan_all(req: ScanAllRequest):
     return _run_scan(req)
 
 
+def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Optional[float] = None) -> Dict[str, Any]:
+    """Autonomous ratcheting trailing take-profit engine (works for both Long and Short).
+    - Once peak PnL >= trailing_activate_pct (default +1.5%), locks breakeven (+0.3%) and continuously ratchets SL.
+    - Tracks peak price at trailing_callback_pct (default 0.8%), auto-tightening to 0.75x callback when peak >= +5%.
+    - Never loosens SL once tightened (ratchet-only).
+    """
+    avg_p = float(pos.get("avg_price") or 0)
+    pos_side = pos.get("side", "long")
+    is_short = (pos_side == "short")
+    if avg_p <= 0 or price <= 0:
+        return {"pnl_pct": 0.0, "peak_pnl": 0.0, "peak_price": price, "sl_price": fallback_sl, "trailing_active": False, "locked_pnl_pct": None, "hit_trailing": False, "eff_cb": 0.8}
+
+    enabled = bool(AUTO_CFG.get("trailing_enabled", True))
+    act_pct = max(0.5, float(AUTO_CFG.get("trailing_activate_pct", 1.5)))
+    cb_pct = max(0.3, float(AUTO_CFG.get("trailing_callback_pct", 0.8)))
+
+    cur_sl = pos.get("sl_price")
+    base_sl = float(cur_sl) if cur_sl else fallback_sl
+
+    if is_short:
+        pnl_pct = (avg_p - price) / avg_p * 100.0
+        prev_peak_px = float(pos.get("peak_price") or avg_p)
+        peak_price = min(prev_peak_px, price)
+        peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct, (avg_p - peak_price) / avg_p * 100.0)
+        trailing_active = bool(pos.get("trailing_active")) or (enabled and peak_pnl >= act_pct)
+        eff_cb = max(0.5, round(cb_pct * 0.75, 2)) if peak_pnl >= 5.0 else cb_pct
+        new_sl = base_sl
+        locked_pnl = None
+        if enabled and trailing_active:
+            be_px = avg_p * 0.997  # +0.3% minimum locked profit
+            trail_px = peak_price * (1.0 + eff_cb / 100.0)
+            cand_sl = round(min(be_px, trail_px), 10)
+            new_sl = round(min(base_sl, cand_sl), 10) if base_sl else cand_sl
+            locked_pnl = round((avg_p - new_sl) / avg_p * 100.0, 2)
+        hit_trailing = bool(enabled and trailing_active and new_sl and price >= new_sl)
+    else:
+        pnl_pct = (price - avg_p) / avg_p * 100.0
+        prev_peak_px = float(pos.get("peak_price") or avg_p)
+        peak_price = max(prev_peak_px, price)
+        peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct, (peak_price - avg_p) / avg_p * 100.0)
+        trailing_active = bool(pos.get("trailing_active")) or (enabled and peak_pnl >= act_pct)
+        eff_cb = max(0.5, round(cb_pct * 0.75, 2)) if peak_pnl >= 5.0 else cb_pct
+        new_sl = base_sl
+        locked_pnl = None
+        if enabled and trailing_active:
+            be_px = avg_p * 1.003  # +0.3% minimum locked profit
+            trail_px = peak_price * (1.0 - eff_cb / 100.0)
+            cand_sl = round(max(be_px, trail_px), 10)
+            new_sl = round(max(base_sl, cand_sl), 10) if base_sl else cand_sl
+            locked_pnl = round((new_sl - avg_p) / avg_p * 100.0, 2)
+        hit_trailing = bool(enabled and trailing_active and new_sl and price <= new_sl)
+
+    return {
+        "pnl_pct": round(pnl_pct, 2),
+        "peak_pnl": round(peak_pnl, 2),
+        "peak_price": round(peak_price, 10),
+        "sl_price": round(new_sl, 10) if new_sl else None,
+        "trailing_active": trailing_active,
+        "locked_pnl_pct": locked_pnl,
+        "hit_trailing": hit_trailing,
+        "eff_cb": eff_cb,
+    }
+
+
 def _apply_scan(req: ScanAllRequest, rows):
     state = load_state()
     actions_taken = []
@@ -623,23 +687,31 @@ def _apply_scan(req: ScanAllRequest, rows):
 
         if pos and pos["qty"] > 0 and pos_side == "long":
             avg_p = float(pos["avg_price"])
-            pnl_pct = ((price - avg_p) / avg_p * 100) if avg_p > 0 else 0.0
-            peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct)
-            dyn_sl = pos.get("sl_price")
+            fallback_sl = round(min(fib_786 * 0.995, avg_p * 0.96), 10) if fib_786 else round(avg_p * 0.96, 10)
+            tr = _compute_trailing_state(pos, price, fallback_sl)
+            pnl_pct, peak_pnl, new_sl = tr["pnl_pct"], tr["peak_pnl"], tr["sl_price"]
             dyn_tp = pos.get("tp_price")
-            # Auto-init SL/TP & update peak PnL + breakeven protection
-            new_sl = dyn_sl or (round(min(fib_786 * 0.995, avg_p * 0.96), 6) if fib_786 else round(avg_p * 0.96, 6))
-            new_tp = dyn_tp or (round(fib_236, 6) if (fib_236 and fib_236 > avg_p * 1.015) else round(avg_p * 1.04, 6))
-            if peak_pnl >= 1.8:
-                be_sl = round(avg_p * 1.003, 6)
-                if be_sl > new_sl:
-                    new_sl = be_sl
-            if peak_pnl != pos.get("peak_pnl_pct") or new_sl != dyn_sl or new_tp != dyn_tp:
-                state = update_position_meta(sym, peak_pnl_pct=round(peak_pnl, 2), sl_price=new_sl, tp_price=new_tp)
-            if (new_tp and price >= new_tp) or (fib_236 and price >= fib_236 and pnl_pct >= 1.2):
+            new_tp = dyn_tp or (round(fib_236, 10) if (fib_236 and fib_236 > avg_p * 1.015) else round(avg_p * 1.06, 10))
+            if (
+                peak_pnl != pos.get("peak_pnl_pct")
+                or tr["peak_price"] != pos.get("peak_price")
+                or new_sl != pos.get("sl_price")
+                or new_tp != dyn_tp
+                or tr["trailing_active"] != pos.get("trailing_active")
+            ):
+                state = update_position_meta(
+                    sym,
+                    peak_pnl_pct=peak_pnl,
+                    peak_price=tr["peak_price"],
+                    sl_price=new_sl,
+                    tp_price=new_tp,
+                    trailing_active=tr["trailing_active"],
+                    locked_pnl_pct=tr["locked_pnl_pct"],
+                )
+            if tr["hit_trailing"]:
+                action, reason = "sell", f"多單觸發自主移動停利(最高{peak_pnl:+.2f}%→回落{tr['eff_cb']}%於{new_sl}鎖利{pnl_pct:+.2f}%)"
+            elif (not tr["trailing_active"]) and ((new_tp and price >= new_tp) or (fib_236 and price >= fib_236 and pnl_pct >= 1.2)):
                 action, reason = "sell", f"多單觸及止盈目標({pnl_pct:+.1f}%)"
-            elif peak_pnl >= 2.8 and pnl_pct <= peak_pnl - 1.0:
-                action, reason = "sell", f"多單觸發移動停利(最高{peak_pnl:+.1f}%回落至{pnl_pct:+.1f}%)"
             elif (new_sl and price <= new_sl) or (fib_786 and price < fib_786 * 0.995) or pnl_pct <= -4.0:
                 action, reason = "sell", f"多單觸發停損保護({pnl_pct:+.1f}%)"
             elif r.get("r123_bear") and fib_500 and price < fib_500:
@@ -647,26 +719,36 @@ def _apply_scan(req: ScanAllRequest, rows):
             elif pnl_pct >= 1.2 and r.get("bear_rev") and fib_500 and price >= fib_500:
                 action, reason = "sell", f"多單淨賺遇反轉訊號({r.get('bear_txt')})落袋({pnl_pct:+.1f}%)"
             else:
-                reason = f"多單持倉中({pnl_pct:+.1f}%｜SL:{new_sl}/TP:{new_tp})"
+                tr_tag = f"｜📈移動停利鎖利{tr['locked_pnl_pct']:+.2f}%" if tr["trailing_active"] and tr["locked_pnl_pct"] is not None else ""
+                reason = f"多單持倉中({pnl_pct:+.1f}%｜SL:{new_sl}{tr_tag})"
         elif pos and pos["qty"] > 0 and pos_side == "short":
             avg_p = float(pos["avg_price"])
-            pnl_pct = ((avg_p - price) / avg_p * 100) if avg_p > 0 else 0.0
-            peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct)
-            dyn_sl = pos.get("sl_price")
+            fallback_sl = round(min(fb_786 * 1.005, avg_p * 1.035), 10) if fb_786 else round(avg_p * 1.035, 10)
+            tr = _compute_trailing_state(pos, price, fallback_sl)
+            pnl_pct, peak_pnl, new_sl = tr["pnl_pct"], tr["peak_pnl"], tr["sl_price"]
             dyn_tp = pos.get("tp_price")
-            new_sl = dyn_sl or (round(min(fb_786 * 1.005, avg_p * 1.035), 6) if fb_786 else round(avg_p * 1.035, 6))
-            new_tp = dyn_tp or (round(fb_236, 6) if (fb_236 and fb_236 < avg_p * 0.985) else round(avg_p * 0.96, 6))
-            if peak_pnl >= 1.8:
-                be_sl = round(avg_p * 0.997, 6)
-                if be_sl < new_sl:
-                    new_sl = be_sl
-            if peak_pnl != pos.get("peak_pnl_pct") or new_sl != dyn_sl or new_tp != dyn_tp:
-                state = update_position_meta(sym, peak_pnl_pct=round(peak_pnl, 2), sl_price=new_sl, tp_price=new_tp)
+            new_tp = dyn_tp or (round(fb_236, 10) if (fb_236 and fb_236 < avg_p * 0.985) else round(avg_p * 0.94, 10))
+            if (
+                peak_pnl != pos.get("peak_pnl_pct")
+                or tr["peak_price"] != pos.get("peak_price")
+                or new_sl != pos.get("sl_price")
+                or new_tp != dyn_tp
+                or tr["trailing_active"] != pos.get("trailing_active")
+            ):
+                state = update_position_meta(
+                    sym,
+                    peak_pnl_pct=peak_pnl,
+                    peak_price=tr["peak_price"],
+                    sl_price=new_sl,
+                    tp_price=new_tp,
+                    trailing_active=tr["trailing_active"],
+                    locked_pnl_pct=tr["locked_pnl_pct"],
+                )
             has_bull_rev = (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish")
-            if (new_tp and price <= new_tp) or (fb_236 and price <= fb_236 and pnl_pct >= 1.2) or pnl_pct >= 4.0:
+            if tr["hit_trailing"]:
+                action, reason = "cover", f"空單觸發自主移動停利(最高{peak_pnl:+.2f}%→反彈{tr['eff_cb']}%於{new_sl}鎖利{pnl_pct:+.2f}%)"
+            elif (not tr["trailing_active"]) and ((new_tp and price <= new_tp) or (fb_236 and price <= fb_236 and pnl_pct >= 1.2)):
                 action, reason = "cover", f"空單觸及下檔止盈目標({pnl_pct:+.1f}%)"
-            elif peak_pnl >= 2.8 and pnl_pct <= peak_pnl - 1.0:
-                action, reason = "cover", f"空單觸發移動停利(最高{peak_pnl:+.1f}%回落至{pnl_pct:+.1f}%)"
             elif (new_sl and price >= new_sl) or (fb_786 and price > fb_786 * 1.005) or pnl_pct <= -3.5:
                 action, reason = "cover", f"空單觸發停損保護({pnl_pct:+.1f}%)"
             elif r.get("r123_bull") and fb_500 and price > fb_500:
@@ -674,7 +756,8 @@ def _apply_scan(req: ScanAllRequest, rows):
             elif pnl_pct >= 1.2 and has_bull_rev and fb_500 and price <= fb_500:
                 action, reason = "cover", f"空單淨賺遇止跌訊號落袋({pnl_pct:+.1f}%)"
             else:
-                reason = f"空單持倉中({pnl_pct:+.1f}%｜SL:{new_sl}/TP:{new_tp})"
+                tr_tag = f"｜📈移動停利鎖利{tr['locked_pnl_pct']:+.2f}%" if tr["trailing_active"] and tr["locked_pnl_pct"] is not None else ""
+                reason = f"空單持倉中({pnl_pct:+.1f}%｜SL:{new_sl}{tr_tag})"
         else:
             if r.get("is_stable_or_flat"):
                 reason = f"振幅過低({r.get('range_pct', 0)}%)，自動排除穩定幣/無波動標的"
@@ -823,6 +906,7 @@ def _apply_scan(req: ScanAllRequest, rows):
 AUTO_CFG: Dict[str, Any] = {
     "enabled": True, "order_amount": 400.0, "crypto_sec": 60, "stock_sec": 120,
     "ai_gate": True, "ollama_model": "qwen3.5:9b",
+    "trailing_enabled": True, "trailing_activate_pct": 1.5, "trailing_callback_pct": 0.8,
 }
 AUTO_STATUS: Dict[str, Any] = {
     "crypto": {"last_run": None, "error": ""},
@@ -865,29 +949,35 @@ def _handle_ws_tick(sym: str, price: float):
     should_trigger = False
     if pos and pos.get("qty", 0) > 0:
         avg_p = float(pos.get("avg_price") or 0)
-        dyn_sl = pos.get("sl_price")
         dyn_tp = pos.get("tp_price")
-        peak_pnl = float(pos.get("peak_pnl_pct") or 0.0)
+        tr = _compute_trailing_state(pos, price)
+        pnl_pct, new_sl = tr["pnl_pct"], tr["sl_price"]
+        # Sub-second ratcheting: persist new peak & tightened trailing SL immediately on meaningful move (>=0.15%)
+        old_peak = float(pos.get("peak_pnl_pct") or 0.0)
+        if (tr["peak_pnl"] >= old_peak + 0.15) or (tr["trailing_active"] and not pos.get("trailing_active")):
+            update_position_meta(
+                sym,
+                peak_pnl_pct=tr["peak_pnl"],
+                peak_price=tr["peak_price"],
+                sl_price=new_sl,
+                trailing_active=tr["trailing_active"],
+                locked_pnl_pct=tr["locked_pnl_pct"],
+            )
         if pos_side == "short":
-            pnl_pct = ((avg_p - price) / avg_p * 100) if avg_p > 0 else 0.0
             if (
-                (dyn_tp and price <= dyn_tp)
-                or (dyn_sl and price >= dyn_sl)
-                or (fb_236 and price <= fb_236 and pnl_pct >= 1.2)
+                tr["hit_trailing"]
+                or (not tr["trailing_active"] and ((dyn_tp and price <= dyn_tp) or (fb_236 and price <= fb_236 and pnl_pct >= 1.2)))
+                or (new_sl and price >= new_sl)
                 or (fb_786 and price > fb_786 * 1.005)
-                or (peak_pnl >= 2.8 and pnl_pct <= peak_pnl - 1.0)
-                or pnl_pct >= 4.0
                 or pnl_pct <= -3.5
             ):
                 should_trigger = True
         else:
-            pnl_pct = ((price - avg_p) / avg_p * 100) if avg_p > 0 else 0.0
             if (
-                (dyn_tp and price >= dyn_tp)
-                or (dyn_sl and price <= dyn_sl)
-                or (fib_236 and price >= fib_236 and pnl_pct >= 1.2)
+                tr["hit_trailing"]
+                or (not tr["trailing_active"] and ((dyn_tp and price >= dyn_tp) or (fib_236 and price >= fib_236 and pnl_pct >= 1.2)))
+                or (new_sl and price <= new_sl)
                 or (fib_786 and price < fib_786 * 0.995)
-                or (peak_pnl >= 2.8 and pnl_pct <= peak_pnl - 1.0)
                 or pnl_pct <= -4.0
             ):
                 should_trigger = True
@@ -1162,6 +1252,9 @@ def api_auto_status():
         "order_amount": AUTO_CFG["order_amount"],
         "ai_gate": AUTO_CFG["ai_gate"],
         "ollama_model": AUTO_CFG["ollama_model"],
+        "trailing_enabled": AUTO_CFG["trailing_enabled"],
+        "trailing_activate_pct": AUTO_CFG["trailing_activate_pct"],
+        "trailing_callback_pct": AUTO_CFG["trailing_callback_pct"],
         "crypto_sec": AUTO_CFG["crypto_sec"],
         "stock_sec": AUTO_CFG["stock_sec"],
         "crypto_last_run": AUTO_STATUS["crypto"]["last_run"],
@@ -1179,6 +1272,9 @@ class AutoConfigRequest(BaseModel):
     order_amount: Optional[float] = None
     ai_gate: Optional[bool] = None
     ollama_model: Optional[str] = None
+    trailing_enabled: Optional[bool] = None
+    trailing_activate_pct: Optional[float] = None
+    trailing_callback_pct: Optional[float] = None
 
 
 @app.post("/api/auto/config")
@@ -1191,6 +1287,12 @@ def api_auto_config(req: AutoConfigRequest):
         AUTO_CFG["ai_gate"] = bool(req.ai_gate)
     if req.ollama_model is not None:
         AUTO_CFG["ollama_model"] = req.ollama_model.strip()
+    if req.trailing_enabled is not None:
+        AUTO_CFG["trailing_enabled"] = bool(req.trailing_enabled)
+    if req.trailing_activate_pct is not None and req.trailing_activate_pct >= 0.5:
+        AUTO_CFG["trailing_activate_pct"] = round(float(req.trailing_activate_pct), 2)
+    if req.trailing_callback_pct is not None and req.trailing_callback_pct >= 0.3:
+        AUTO_CFG["trailing_callback_pct"] = round(float(req.trailing_callback_pct), 2)
     return api_auto_status()
 
 

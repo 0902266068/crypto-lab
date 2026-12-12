@@ -918,9 +918,25 @@ def review_open_position_ai(
 請嚴格只回傳 JSON：
 {{"action": "hold" 或 "close", "new_sl": 數字或null, "new_tp": 數字或null, "thought": "35字內繁體中文研究結論（說明為何續抱或為何平倉）"}}"""
 
-    d, err, used = freellm_chat_json(prompt, "auto:fast", timeout=22.0)
+    d, err, used = freellm_chat_json(prompt, "auto:fast", timeout=40.0)
     if d is None:
-        return None, err
+        # Quantitative fallback so patrol never goes silent when FreeLLMAPI is slow/offline
+        if pnl_pct >= 1.8:
+            be_sl = round(avg_p * (0.997 if is_short else 1.003), 10)
+            return {
+                "action": "hold",
+                "new_sl": be_sl,
+                "new_tp": None,
+                "thought": f"獲利{pnl_pct:+.2f}%，自動上移保本止損至{be_sl}（FreeLLM暫忙）",
+                "model": "量化保本引擎",
+            }, ""
+        return {
+            "action": "hold",
+            "new_sl": None,
+            "new_tp": None,
+            "thought": f"損益{pnl_pct:+.2f}%、日線{row.get('trend_dir')}、K線{row.get('candle_bias')}，續抱守SL/TP（FreeLLM暫忙）",
+            "model": "量化巡檢引擎",
+        }, ""
     act = str(d.get("action", "hold")).strip().lower()
     if act not in ("hold", "close"):
         act = "hold"

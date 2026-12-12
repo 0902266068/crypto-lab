@@ -206,7 +206,7 @@ class AIStepRequest(BaseModel):
     take_profit_pct: float = 5.0
     auto_execute: bool = True
     use_llm: bool = True
-    model: str = "auto:fast"
+    model: str = "free-router"
     provider: str = "freellmapi"  # Safe default: FreeLLMAPI (zero local GPU load)
 
 
@@ -1348,7 +1348,7 @@ def _live_news_loop():
                     f"非小號：{fxh}\n快訊：\n" + "\n".join(heads) +
                     '\n只回傳 JSON：{"sentiment":"偏多或偏空或中性","credibility":80,"summary":"一句話重點"}'
                 )
-                d, _, _ = freellm_chat_json(prompt, "auto:fast", timeout=20.0)
+                d, _, _ = freellm_chat_json(prompt, "free-router", timeout=15.0)
                 if d:
                     LIVE_NEWS_STATE["ai_sentiment"] = str(d.get("sentiment", "中性"))
                     LIVE_NEWS_STATE["ai_credibility"] = d.get("credibility")

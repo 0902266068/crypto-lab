@@ -131,30 +131,43 @@ def format_ai_memory() -> str:
     return "\n".join(lines) if lines else "（尚無累積守則，平倉後將自動複盤學習）"
 
 
-def freellm_chat_json(prompt: str, model: str = "", timeout: float = 25.0) -> Tuple[Dict[str, Any] | None, str, str]:
-    """Call FreeLLMAPI expecting JSON (zero local GPU usage)."""
+def freellm_chat_json(prompt: str, model: str = "", timeout: float = 20.0) -> Tuple[Dict[str, Any] | None, str, str]:
+    """Call FreeLLMAPI expecting JSON with automatic fast model failover (zero local GPU usage)."""
     env = load_env()
     api_key = env.get("FREELLMAPI_KEY", "").strip()
     if not api_key:
         return None, "未設定 FREELLMAPI_KEY", ""
     base_url = _detect_base_url(env)
-    use_model = (model or env.get("FREELLMAPI_MODEL", "auto:fast")).strip()
-    try:
-        with httpx.Client(timeout=timeout) as client:
-            r = client.post(
-                f"{base_url}/v1/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"model": use_model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
-            )
-            if r.status_code >= 400:
-                return None, f"FreeLLMAPI HTTP {r.status_code}", use_model
-            txt = r.json()["choices"][0]["message"]["content"].strip()
-            m = re.search(r"\{.*\}", txt, re.S)
-            if not m:
-                return None, "FreeLLMAPI 回應無法解析", use_model
-            return json.loads(m.group(0)), "", use_model
-    except Exception as e:
-        return None, f"FreeLLMAPI 連線失敗: {str(e)[:60]}", use_model
+    primary = (model or env.get("FREELLMAPI_MODEL", "free-router")).strip()
+    if primary in ("", "auto:fast"):
+        primary = env.get("FREELLMAPI_MODEL", "free-router").strip() or "free-router"
+    candidates: List[str] = []
+    for m_id in (primary, "free-router", "gpt-oss-20b", "llama-3.3-70b", "auto"):
+        if m_id and m_id not in candidates:
+            candidates.append(m_id)
+    last_err = ""
+    per_try_timeout = min(timeout, 12.0)
+    with httpx.Client(timeout=per_try_timeout) as client:
+        for use_model in candidates:
+            try:
+                r = client.post(
+                    f"{base_url}/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={"model": use_model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
+                )
+                if r.status_code >= 400:
+                    last_err = f"FreeLLMAPI({use_model}) HTTP {r.status_code}"
+                    continue
+                txt = r.json()["choices"][0]["message"]["content"].strip()
+                m = re.search(r"\{.*\}", txt, re.S)
+                if not m:
+                    last_err = f"FreeLLMAPI({use_model}) 回應無法解析"
+                    continue
+                return json.loads(m.group(0)), "", use_model
+            except Exception as e:
+                last_err = f"FreeLLMAPI({use_model}) 連線失敗: {str(e)[:50]}"
+                continue
+    return None, last_err or "FreeLLMAPI 所有備援路由皆無回應", candidates[0]
 
 
 def _append_training_sample(trades: List[Dict[str, Any]], rules: List[str], knowledge: List[str], summary: str) -> int:
@@ -859,7 +872,9 @@ def ask_freellmapi_decision(
         return None, "未設定 FREELLMAPI_KEY"
 
     base_url = _detect_base_url(env)
-    use_model = model.strip() or env.get("FREELLMAPI_MODEL", "auto:fast")
+    use_model = model.strip() or env.get("FREELLMAPI_MODEL", "free-router")
+    if use_model == "auto:fast":
+        use_model = env.get("FREELLMAPI_MODEL", "free-router") or "free-router"
 
     news_text = (
         f"【鉅亨網財經快訊】{'; '.join(news.get('cnyes', [])[:3]) or '無'}\n"
@@ -1027,57 +1042,51 @@ def ask_freellmapi_decision(
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        with httpx.Client(timeout=25.0) as client:
-            r = client.post(
-                f"{base_url}/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": use_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.2,
-                },
-            )
-            # If 404 (e.g., model not found), query /v1/models and retry with first available model
-            if r.status_code == 404:
-                mr = client.get(f"{base_url}/v1/models", headers=headers)
-                if mr.status_code == 200:
-                    mdata = mr.json().get("data", [])
-                    if mdata and isinstance(mdata, list):
-                        fallback_model = mdata[0].get("id")
-                        if fallback_model and fallback_model != use_model:
-                            use_model = fallback_model
-                            r = client.post(
-                                f"{base_url}/v1/chat/completions",
-                                headers=headers,
-                                json={
-                                    "model": use_model,
-                                    "messages": [{"role": "user", "content": prompt}],
-                                    "temperature": 0.2,
-                                },
-                            )
-            if r.status_code >= 400:
-                return None, f"FreeLLMAPI ({base_url}, model={use_model}) HTTP {r.status_code}: {r.text[:160]}"
-            data = r.json()
-            content = data["choices"][0]["message"]["content"].strip()
-            # Extract JSON object if wrapped in markdown
-            m = re.search(r"\{.*\}", content, re.S)
-            if not m:
-                return None, f"模型回應格式無法解析: {content[:80]}"
-            parsed = json.loads(m.group(0))
-            act = str(parsed.get("action", "hold")).lower().strip()
-            if act not in ("buy", "sell", "hold"):
-                act = "hold"
-            return {
-                "action": act,
-                "confidence": int(parsed.get("confidence", 50)),
-                "credibility_score": int(parsed.get("credibility_score", 70)),
-                "stop_loss_price": parsed.get("stop_loss_price"),
-                "take_profit_price": parsed.get("take_profit_price"),
-                "credibility_note": str(parsed.get("credibility_note", "")),
-                "news_summary": str(parsed.get("news_summary", "")),
-                "reason": str(parsed.get("reason", "")),
-                "model": use_model,
-            }, ""
+        try_models = []
+        for m_id in (use_model, "free-router", "gpt-oss-20b", "llama-3.3-70b"):
+            if m_id and m_id not in try_models:
+                try_models.append(m_id)
+        last_err = ""
+        with httpx.Client(timeout=14.0) as client:
+            for cand_m in try_models:
+                try:
+                    r = client.post(
+                        f"{base_url}/v1/chat/completions",
+                        headers=headers,
+                        json={
+                            "model": cand_m,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.2,
+                        },
+                    )
+                    if r.status_code >= 400:
+                        last_err = f"FreeLLMAPI ({cand_m}) HTTP {r.status_code}: {r.text[:120]}"
+                        continue
+                    data = r.json()
+                    content = data["choices"][0]["message"]["content"].strip()
+                    m = re.search(r"\{.*\}", content, re.S)
+                    if not m:
+                        last_err = f"模型({cand_m})回應格式無法解析: {content[:80]}"
+                        continue
+                    parsed = json.loads(m.group(0))
+                    act = str(parsed.get("action", "hold")).lower().strip()
+                    if act not in ("buy", "sell", "hold"):
+                        act = "hold"
+                    return {
+                        "action": act,
+                        "confidence": int(parsed.get("confidence", 50)),
+                        "credibility_score": int(parsed.get("credibility_score", 70)),
+                        "stop_loss_price": parsed.get("stop_loss_price"),
+                        "take_profit_price": parsed.get("take_profit_price"),
+                        "credibility_note": str(parsed.get("credibility_note", "")),
+                        "news_summary": str(parsed.get("news_summary", "")),
+                        "reason": str(parsed.get("reason", "")),
+                        "model": cand_m,
+                    }, ""
+                except Exception as e:
+                    last_err = f"FreeLLMAPI ({cand_m}) 逾時/錯誤: {str(e)[:80]}"
+                    continue
+        return None, last_err or f"無法連線 FreeLLMAPI ({base_url})"
     except Exception as e:
         return None, f"無法連線 FreeLLMAPI ({base_url}): {e}"
 

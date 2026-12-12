@@ -106,33 +106,33 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
     fib_low = float(fib_win["low"].min())
     diff = fib_high - fib_low
     fib_levels = {
-        "0": round(fib_high, 6),
-        "0.236": round(fib_high - diff * 0.236, 6),
-        "0.382": round(fib_high - diff * 0.382, 6),
-        "0.5": round(fib_high - diff * 0.500, 6),
-        "0.618": round(fib_high - diff * 0.618, 6),
-        "0.786": round(fib_high - diff * 0.786, 6),
-        "1": round(fib_low, 6),
+        "0": round(fib_high, 10),
+        "0.236": round(fib_high - diff * 0.236, 10),
+        "0.382": round(fib_high - diff * 0.382, 10),
+        "0.5": round(fib_high - diff * 0.500, 10),
+        "0.618": round(fib_high - diff * 0.618, 10),
+        "0.786": round(fib_high - diff * 0.786, 10),
+        "1": round(fib_low, 10),
     }
     fib_ext = {
-        "1.13": round(fib_high + diff * 0.13, 6),
-        "1.272": round(fib_high + diff * 0.272, 6),
-        "1.414": round(fib_high + diff * 0.414, 6),
-        "1.618": round(fib_high + diff * 0.618, 6),
+        "1.13": round(fib_high + diff * 0.13, 10),
+        "1.272": round(fib_high + diff * 0.272, 10),
+        "1.414": round(fib_high + diff * 0.414, 10),
+        "1.618": round(fib_high + diff * 0.618, 10),
     }
     # Reverse usage (downtrend view): downside extension targets below the swing low,
     # and bounce-resistance retracement levels measured from the swing low upward.
     fib_down_ext = {
-        "1.13": round(fib_low - diff * 0.13, 6),
-        "1.272": round(fib_low - diff * 0.272, 6),
-        "1.414": round(fib_low - diff * 0.414, 6),
+        "1.13": round(fib_low - diff * 0.13, 10),
+        "1.272": round(fib_low - diff * 0.272, 10),
+        "1.414": round(fib_low - diff * 0.414, 10),
     }
     fib_bounce = {
-        "0.236": round(fib_low + diff * 0.236, 6),
-        "0.382": round(fib_low + diff * 0.382, 6),
-        "0.5": round(fib_low + diff * 0.5, 6),
-        "0.618": round(fib_low + diff * 0.618, 6),
-        "0.786": round(fib_low + diff * 0.786, 6),
+        "0.236": round(fib_low + diff * 0.236, 10),
+        "0.382": round(fib_low + diff * 0.382, 10),
+        "0.5": round(fib_low + diff * 0.5, 10),
+        "0.618": round(fib_low + diff * 0.618, 10),
+        "0.786": round(fib_low + diff * 0.786, 10),
     }
     if diff > 0:
         retr = (fib_high - price) / diff
@@ -153,7 +153,7 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
         bias = "震盪中性"
 
     return {
-        "price": round(price, 6),
+        "price": round(price, 10),
         "change_pct": round(change_pct, 2),
         "rsi14": round(float(rsi), 2) if pd.notna(rsi) else None,
         "ma7": round(float(ma7), 6) if pd.notna(ma7) else None,

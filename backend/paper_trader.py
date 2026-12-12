@@ -141,7 +141,7 @@ def _execute_paper_trade_unlocked(
         "market": market,
         "symbol": symbol,
         "side": side,
-        "price": round(price, 6),
+        "price": round(price, 10),
         "qty": round(qty, 6),
         "fee": round(fee, 4),
         "pnl": pnl,

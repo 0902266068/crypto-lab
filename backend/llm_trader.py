@@ -11,6 +11,9 @@ import httpx
 
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 MEMORY_FILE = Path(__file__).resolve().parent.parent / "data" / "ai_memory.json"
+TRAINING_DATASET_FILE = Path(__file__).resolve().parent.parent / "data" / "training_dataset.jsonl"
+LOCAL_TRADER_MODEL = "crypto-trader-ai:latest"
+BASE_OLLAMA_MODEL = "qwen3.5:9b"
 _MEMORY_LOCK = threading.Lock()
 _NEWS_CACHE: Dict[str, Tuple[float, Dict[str, List[str]]]] = {}
 NEWS_CACHE_TTL = 5.0  # seconds (near real-time news sync)
@@ -153,16 +156,95 @@ def freellm_chat_json(prompt: str, model: str = "", timeout: float = 25.0) -> Tu
         return None, f"FreeLLMAPI 連線失敗: {str(e)[:60]}", use_model
 
 
+def _append_training_sample(trades: List[Dict[str, Any]], rules: List[str], knowledge: List[str], summary: str) -> int:
+    """Append real trading reflection into JSONL fine-tuning dataset and return total sample count."""
+    try:
+        TRAINING_DATASET_FILE.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "time": int(time.time()),
+            "closed_trades": [
+                {
+                    "symbol": t.get("symbol"),
+                    "side": t.get("side"),
+                    "price": t.get("price"),
+                    "pnl": t.get("pnl"),
+                    "note": str(t.get("note", ""))[:120],
+                }
+                for t in (trades or [])[:10]
+                if t.get("pnl") is not None
+            ],
+            "learned_rules": rules,
+            "learned_knowledge": knowledge,
+            "summary": summary,
+        }
+        with TRAINING_DATASET_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return sum(1 for _ in TRAINING_DATASET_FILE.open("r", encoding="utf-8"))
+    except Exception:
+        return 0
+
+
+def sync_local_ollama_trader_model(
+    mem: Dict[str, Any],
+    base_model: str = BASE_OLLAMA_MODEL,
+    target_model: str = LOCAL_TRADER_MODEL,
+) -> Tuple[bool, str]:
+    """Compile/update the dedicated local Ollama model (crypto-trader-ai:latest) with all learned rules & knowledge.
+    Shares base GGUF weights (zero extra disk, ~0.5s build, safe num_ctx=4096 for RTX 3080).
+    """
+    env = load_env()
+    base_url = (env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
+    use_base = (base_model or BASE_OLLAMA_MODEL).strip()
+    if use_base == target_model or use_base == "crypto-trader-ai":
+        use_base = BASE_OLLAMA_MODEL
+
+    rules_txt = "\n".join(f"{i+1}. {r}" for i, r in enumerate((mem.get("rules") or [])[:10]))
+    know_txt = "\n".join(f"- {k}" for k in (mem.get("knowledge") or [])[:8])
+    system_prompt = f"""你是專屬的本地順勢多空雙向操盤 AI（{target_model}），精通《自然交易法》、4H/日線斐波那契（0.236/0.382/0.5/0.618/0.786 與擴展 1.13/1.272/1.414/1.618）、123 反轉法則、量價分析、以損定倉（1R=2%）與自主移動停利。
+
+【已內化之實戰操盤守則】
+{rules_txt}
+
+【已內化之財經知識與操作手法】
+{know_txt}
+
+你必須嚴格遵守上述所有守則與知識進行風控審核、持倉巡檢與複盤進化，並依要求回傳精準繁體中文 JSON。"""
+
+    try:
+        with httpx.Client(timeout=30.0) as client:
+            r = client.post(
+                f"{base_url}/api/create",
+                json={
+                    "model": target_model,
+                    "from": use_base,
+                    "system": system_prompt,
+                    "parameters": {"num_ctx": 4096, "temperature": 0.2},
+                    "stream": False,
+                },
+            )
+            if r.status_code < 400:
+                return True, f"已同步燒錄本地模型 {target_model} (基底 {use_base})"
+            return False, f"Ollama /api/create HTTP {r.status_code}: {r.text[:100]}"
+    except Exception as e:
+        return False, f"Ollama 離線，略過本地模型同步: {str(e)[:60]}"
+
+
 def reflect_on_trades(
     trades: List[Dict[str, Any]],
-    model: str = "auto:fast",
+    model: str = LOCAL_TRADER_MODEL,
     live_headlines: List[str] | None = None,
     fxh_text: str = "",
 ) -> Dict[str, Any]:
-    """Use FreeLLMAPI (0% local GPU load) to reflect on closed trades + macro news into ai_memory.json."""
+    """Use LOCAL Ollama first (safe num_ctx=4096, think=False) to reflect & re-compile crypto-trader-ai:latest; falls back to FreeLLMAPI on cloud."""
     closed = [t for t in (trades or []) if t.get("pnl") is not None][:12]
     mem = load_ai_memory()
     if not closed and not live_headlines:
+        ok, msg = sync_local_ollama_trader_model(mem)
+        if ok:
+            mem["local_model"] = LOCAL_TRADER_MODEL
+            mem["local_model_synced_at"] = int(time.time())
+            mem["local_sync_note"] = msg
+            save_ai_memory(mem)
         return mem
     summary_lines = []
     wins = 0
@@ -181,7 +263,7 @@ def reflect_on_trades(
 
     prompt = f"""你是正在自我進化的專業順勢多空雙向操盤手（精通斐波那契自然交易法、123反轉法則、量價分析與總體財經宏觀）。
 請結合「最近已平倉交易複盤」與「最新財經/幣圈新聞與市場情緒」，持續精進你的 AI 記憶庫：
-1. 提煉 5 到 8 條最精簡、可直接執行的「實戰操盤守則」（每條 30 字內，涵蓋多空順勢、斐波止盈止損、避開假訊號與低勝率錯誤）。
+1. 提煉 5 到 8 條最精簡、可直接執行的「實戰操盤守則」（每條 30 字內，涵蓋多空順勢、斐波止盈止損、自主移動停利、避開假訊號與低勝率錯誤）。
 2. 整理 4 到 6 條「財經知識與操作手法進化筆記」（每條 40 字內，結合總經/美股/幣圈新聞、市場情緒與技術面操作心法）。
 
 【目前戰績】
@@ -202,7 +284,19 @@ def reflect_on_trades(
 
 請嚴格只回傳 JSON：
 {{"rules": ["守則1", "守則2", ...], "knowledge": ["【分類】財經知識或操作手法1", ...], "summary": "一句話總結本次複盤與學習重點(45字內)"}}"""
-    data, err, used = freellm_chat_json(prompt, "auto:fast", timeout=30.0)
+
+    # Primary: Local Ollama (so your local RTX 3080 model genuinely learns!) -> Fallback: FreeLLMAPI (for Render cloud)
+    ol_target = model or BASE_OLLAMA_MODEL
+    data, err, used = _ollama_chat_json(prompt, ol_target, timeout=45.0)
+    if data is None and ol_target != BASE_OLLAMA_MODEL:
+        data, err, used = _ollama_chat_json(prompt, BASE_OLLAMA_MODEL, timeout=45.0)
+    if data is not None:
+        used = f"Ollama:{used}"
+    else:
+        data, err, used = freellm_chat_json(prompt, "auto:fast", timeout=30.0)
+        if data is not None:
+            used = f"FreeLLM:{used}"
+
     if data and isinstance(data.get("rules"), list):
         clean_rules = [str(x).strip() for x in data["rules"] if str(x).strip()][:10]
         clean_know = [str(x).strip() for x in (data.get("knowledge") or []) if str(x).strip()][:8]
@@ -213,13 +307,22 @@ def reflect_on_trades(
         if clean_rules or clean_know:
             mem["updated_at"] = int(time.time())
             mem["model"] = used
+            rev_summary = str(data.get("summary", "完成自動複盤與財經進修"))[:90]
             reviews = mem.get("reviews") or []
             reviews.insert(0, {
                 "time": int(time.time()),
                 "model": used,
-                "summary": str(data.get("summary", "完成自動複盤與財經進修"))[:90],
+                "summary": rev_summary,
             })
             mem["reviews"] = reviews[:20]
+            samples = _append_training_sample(trades, mem.get("rules") or [], mem.get("knowledge") or [], rev_summary)
+            if samples:
+                mem["training_samples"] = samples
+            ok, sync_msg = sync_local_ollama_trader_model(mem)
+            if ok:
+                mem["local_model"] = LOCAL_TRADER_MODEL
+                mem["local_model_synced_at"] = int(time.time())
+                mem["local_sync_note"] = sync_msg
             save_ai_memory(mem)
     return mem
 
@@ -549,13 +652,23 @@ RSI：{row.get('rsi14')}
 {lessons}
 
 請只回傳 JSON：{{"approve": true 或 false, "reason": "30字內繁體中文理由"}}"""
-    d, err, used = freellm_chat_json(prompt, "auto:fast", timeout=20.0)
-    if d is None:
-        return None, err
+    # Primary: Local trained Ollama model (crypto-trader-ai:latest -> fallback qwen3.5:9b)
+    # Fallback: FreeLLMAPI when Ollama is offline (e.g., Render cloud)
+    ol_target = (model or LOCAL_TRADER_MODEL).strip()
+    d, err, used = _ollama_chat_json(prompt, ol_target, timeout=25.0)
+    if d is None and ol_target != BASE_OLLAMA_MODEL:
+        d, err, used = _ollama_chat_json(prompt, BASE_OLLAMA_MODEL, timeout=25.0)
+    if d is not None:
+        tag = f"本地Ollama:{used}"
+    else:
+        d, err, used = freellm_chat_json(prompt, "auto:fast", timeout=20.0)
+        if d is None:
+            return None, err
+        tag = f"FreeLLM:{used}"
     ap = d.get("approve")
     if isinstance(ap, str):
         ap = ap.strip().lower() in ("true", "yes", "是", "核准")
-    return {"approve": bool(ap), "reason": str(d.get("reason", ""))[:60], "model": f"FreeLLM:{used}"}, ""
+    return {"approve": bool(ap), "reason": str(d.get("reason", ""))[:60], "model": tag}, ""
 
 
 def _unused_old_gate(row: Dict[str, Any], model: str = "", trades: List[Dict[str, Any]] | None = None):
@@ -918,23 +1031,31 @@ def review_open_position_ai(
 請嚴格只回傳 JSON：
 {{"action": "hold" 或 "close", "new_sl": 數字或null, "new_tp": 數字或null, "thought": "35字內繁體中文研究結論（說明為何續抱或為何平倉）"}}"""
 
-    d, err, used = freellm_chat_json(prompt, "auto:fast", timeout=40.0)
+    # Primary: Local trained Ollama model (crypto-trader-ai:latest -> fallback qwen3.5:9b)
+    d, err, used = _ollama_chat_json(prompt, LOCAL_TRADER_MODEL, timeout=30.0)
     if d is None:
-        # Quantitative fallback so patrol never goes silent when FreeLLMAPI is slow/offline
-        if pnl_pct >= 1.8:
+        d, err, used = _ollama_chat_json(prompt, BASE_OLLAMA_MODEL, timeout=30.0)
+    if d is not None:
+        used_tag = f"本地Ollama:{used}"
+    else:
+        d, err, used = freellm_chat_json(prompt, "auto:fast", timeout=35.0)
+        used_tag = f"FreeLLM:{used}"
+    if d is None:
+        # Quantitative fallback so patrol never goes silent when both local Ollama & FreeLLMAPI are busy
+        if pnl_pct >= 1.5:
             be_sl = round(avg_p * (0.997 if is_short else 1.003), 10)
             return {
                 "action": "hold",
                 "new_sl": be_sl,
                 "new_tp": None,
-                "thought": f"獲利{pnl_pct:+.2f}%，自動上移保本止損至{be_sl}（FreeLLM暫忙）",
+                "thought": f"獲利{pnl_pct:+.2f}%，自動上移保本止損至{be_sl}（AI暫忙）",
                 "model": "量化保本引擎",
             }, ""
         return {
             "action": "hold",
             "new_sl": None,
             "new_tp": None,
-            "thought": f"損益{pnl_pct:+.2f}%、日線{row.get('trend_dir')}、K線{row.get('candle_bias')}，續抱守SL/TP（FreeLLM暫忙）",
+            "thought": f"損益{pnl_pct:+.2f}%、日線{row.get('trend_dir')}、K線{row.get('candle_bias')}，續抱守SL/TP",
             "model": "量化巡檢引擎",
         }, ""
     act = str(d.get("action", "hold")).strip().lower()
@@ -942,13 +1063,13 @@ def review_open_position_ai(
         act = "hold"
     def _opt_float(v):
         try:
-            return round(float(v), 6) if v is not None and float(v) > 0 else None
+            return round(float(v), 10) if v is not None and float(v) > 0 else None
         except (TypeError, ValueError):
             return None
     return {
         "action": act,
         "new_sl": _opt_float(d.get("new_sl")),
         "new_tp": _opt_float(d.get("new_tp")),
-        "thought": str(d.get("thought", "持續觀察中"))[:80],
-        "model": f"FreeLLM:{used}",
+        "thought": f"[{used_tag}] " + str(d.get("thought", "持續觀察中"))[:75],
+        "model": used_tag,
     }, ""

@@ -905,7 +905,7 @@ def _apply_scan(req: ScanAllRequest, rows):
 # Crypto: checked every 15s (Binance has generous limits). Stocks: every 120s (free quote source limits).
 AUTO_CFG: Dict[str, Any] = {
     "enabled": True, "order_amount": 400.0, "crypto_sec": 60, "stock_sec": 120,
-    "ai_gate": True, "ollama_model": "qwen3.5:9b",
+    "ai_gate": True, "ollama_model": "crypto-trader-ai:latest",
     "trailing_enabled": True, "trailing_activate_pct": 1.5, "trailing_callback_pct": 0.8,
 }
 AUTO_STATUS: Dict[str, Any] = {

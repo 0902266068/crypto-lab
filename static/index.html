@@ -973,9 +973,14 @@
         const knowledge = m.knowledge || [];
         const latestRev = (m.reviews || [])[0];
         let html = "";
+        if (m.local_model) {
+          const syncTs = m.local_model_synced_at ? new Date(m.local_model_synced_at * 1000).toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+          const samples = m.training_samples ? `｜累積學習樣本 ${m.training_samples} 筆` : "";
+          html += `<div style="color:#fbbf24; font-weight:700; margin-bottom:4px;">🖥️ 本地專屬學習模型：${m.local_model}（上次燒錄 ${syncTs}${samples}）</div>`;
+        }
         if (latestRev && latestRev.summary) {
           const tsStr = latestRev.time ? new Date(latestRev.time * 1000).toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
-          html += `<div style="color:#38bdf8; margin-bottom:4px;">📝 最新複盤 (${tsStr})：${latestRev.summary}</div>`;
+          html += `<div style="color:#38bdf8; margin-bottom:4px;">📝 最新複盤 (${tsStr}｜${latestRev.model || '本地AI'})：${latestRev.summary}</div>`;
         }
         if (rules.length) {
           html += `<div style="color:#c084fc; font-weight:700; margin-top:2px;">⚔️ 實戰操盤守則（每筆平倉＋每30分自動進化）：</div>`;

@@ -454,8 +454,8 @@ def _build_scan_watchlist():
                     qv = float(x.get("quoteVolume") or 0)
                 except (TypeError, ValueError):
                     continue
-                # Real-money safety: reject stablecoins (<1.5% range) & illiquid rug-risk micro-caps (<$3M 24h vol)
-                if lo <= 0 or (hi - lo) / lo < 0.015 or qv < 3_000_000:
+                # Real-money safety: reject stablecoins (<1.5% range) & illiquid rug-risk micro-caps (<$1M 24h vol)
+                if lo <= 0 or (hi - lo) / lo < 0.015 or qv < 1_000_000:
                     continue
                 usdt_pairs.append(x)
             usdt_pairs.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)

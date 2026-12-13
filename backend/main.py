@@ -427,7 +427,7 @@ def api_ai_step(req: AIStepRequest):
 
 
 def _build_scan_watchlist():
-    """Dynamically load Top 25 liquid non-stablecoin Binance USDT pairs + Top 25 US stocks/ETFs."""
+    """Dynamically load Top 80 liquid non-stablecoin Binance USDT pairs (mainstream + altcoins) + Top 25 US stocks/ETFs."""
     import httpx
     crypto_list = []
     try:
@@ -454,12 +454,12 @@ def _build_scan_watchlist():
                     qv = float(x.get("quoteVolume") or 0)
                 except (TypeError, ValueError):
                     continue
-                # Auto-reject any stablecoin or dead pair with < 1.5% 24h range or < $5M volume
-                if lo <= 0 or (hi - lo) / lo < 0.015 or qv < 5_000_000:
+                # Real-money safety: reject stablecoins (<1.5% range) & illiquid rug-risk micro-caps (<$3M 24h vol)
+                if lo <= 0 or (hi - lo) / lo < 0.015 or qv < 3_000_000:
                     continue
                 usdt_pairs.append(x)
             usdt_pairs.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)
-            for item in usdt_pairs[:25]:
+            for item in usdt_pairs[:80]:
                 sym = item["symbol"]
                 crypto_list.append(("crypto", sym, sym.replace("USDT", "")))
     except Exception:
@@ -547,6 +547,7 @@ def _scan_one(item):
         r123 = s.get("reversal_123") or {}
         chip = s.get("chip") or {}
         alpha = s.get("alpha") or {}
+        tv_pro = s.get("tv_pro") or {}
         win60 = df.tail(60)
         lo60 = float(win60["low"].min()) if not win60.empty else 0.0
         hi60 = float(win60["high"].max()) if not win60.empty else 0.0
@@ -581,6 +582,13 @@ def _scan_one(item):
             "alpha_triggers": alpha.get("triggers") or [],
             "alpha_slope_dir": alpha.get("slope_dir", "range"),
             "alpha_text": alpha.get("text", ""),
+            "tv_st_dir": tv_pro.get("st_dir", 0),
+            "tv_adx": tv_pro.get("adx"),
+            "tv_sqz_on": tv_pro.get("sqz_on", False),
+            "tv_sqz_turn": tv_pro.get("sqz_turn", "neutral"),
+            "tv_vwap_bias": tv_pro.get("vwap_bias", "neutral"),
+            "tv_atr_pct": tv_pro.get("atr_pct"),
+            "tv_text": tv_pro.get("text", ""),
             "r123_bear": bool(r123.get("bearish")),
             "r123_bull": bool(r123.get("bullish")),
             "range_pct": round(range_pct, 2),
@@ -597,7 +605,7 @@ def _scan_one(item):
 
 
 def _run_scan(req: ScanAllRequest, watchlist=None):
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=12) as ex:
         rows = list(ex.map(_scan_one, watchlist or SCAN_WATCHLIST))
     # Fetch outside the lock (slow); only the read-decide-trade step is serialised
     with TRADE_LOCK:
@@ -882,6 +890,39 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
         else:
             score += 7
 
+    # TradingView Pro Suite Confluence & Real-Money ATR Volatility Guard
+    atr_pct = r.get("tv_atr_pct")
+    if atr_pct is not None and atr_pct > 8.5:
+        veto = veto or f"4H ATR波動率過高({atr_pct}% > 8.5%)，防山寨幣劇烈插針爆倉"
+    tv_hits = 0
+    if (side == "buy" and r.get("tv_st_dir") == 1) or (side == "short" and r.get("tv_st_dir") == -1):
+        tv_hits += 1
+    if (side == "buy" and r.get("tv_sqz_turn") == "bullish") or (side == "short" and r.get("tv_sqz_turn") == "bearish"):
+        tv_hits += 1
+    if r.get("tv_adx") is not None and float(r["tv_adx"]) >= 18.0:
+        tv_hits += 1
+    if (side == "buy" and r.get("tv_vwap_bias") == "bullish") or (side == "short" and r.get("tv_vwap_bias") == "bearish"):
+        tv_hits += 1
+    if r.get("tv_text"):
+        if tv_hits == 0:
+            veto = veto or "TradingView四大專業指標(Supertrend/ADX/Squeeze/VWAP)全數背離，審慎放棄"
+        elif tv_hits >= 3:
+            score += 10
+            notes.append(f"TV專業{tv_hits}/4強共振")
+        elif tv_hits == 2:
+            score += 5
+            notes.append("TV專業2/4確認")
+
+    # ATR-adaptive structural SL (keeps real-money altcoins from noise stop-outs while Kelly 1R controls dollar risk!)
+    if atr_pct is not None and atr_pct > 0:
+        sl_dist_pct = min(0.050, max(0.032, round(atr_pct * 2.2 / 100.0, 4)))
+        sl_px = round(price * (1.0 + sl_dist_pct if side == "short" else 1.0 - sl_dist_pct), 10)
+        min_tp_dist = sl_dist_pct * 1.65
+        if side == "short" and (not tp_px or (price - tp_px) / price < min_tp_dist):
+            tp_px = round(price * (1.0 - min_tp_dist), 10)
+        elif side == "buy" and (not tp_px or (tp_px - price) / price < min_tp_dist):
+            tp_px = round(price * (1.0 + min_tp_dist), 10)
+
     # Natural Risk-Reward Geometry Check (must have R:R >= 1.5!)
     rr = 0.0
     if sl_px and tp_px:
@@ -1063,8 +1104,8 @@ def _apply_scan(req: ScanAllRequest, rows):
                             reason = f"多因子共振分數不足({q['score']}/{min_qscore}分)｜{q['summary']}"
                         else:
                             action = cand_side
-                            # Always give 3.5% true structural breathing room on entry!
-                            stop_px = round(price * (1.035 if cand_side == "short" else 0.965), 10)
+                            # Use ATR-adaptive structural SL (3.2%~5.0%) from quant confluence engine!
+                            stop_px = q["sl"] or round(price * (1.035 if cand_side == "short" else 0.965), 10)
                             q_tp_px = q["tp"] or round(price * (0.94 if cand_side == "short" else 1.06), 10)
                             q_risk_pct = q["risk_pct"]
                             side_cn = "順勢做多" if cand_side == "buy" else "順勢做空"

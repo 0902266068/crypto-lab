@@ -33,6 +33,53 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     d["bb_upper"] = bb_mid + 2 * bb_std
     d["bb_lower"] = bb_mid - 2 * bb_std
 
+    # TradingView Pro Suite: ATR(14), Supertrend(10, 3.0), ADX(14), LazyBear Squeeze Momentum, VWAP(20), EMA(200)
+    high, low, vol = d["high"], d["low"], d["volume"]
+    tr = pd.concat([(high - low), (high - close.shift(1)).abs(), (low - close.shift(1)).abs()], axis=1).max(axis=1)
+    d["atr14"] = tr.rolling(14).mean()
+    atr10 = tr.rolling(10).mean()
+
+    hl2 = (high + low) / 2.0
+    ub = (hl2 + 3.0 * atr10).values
+    lb = (hl2 - 3.0 * atr10).values
+    cv = close.values
+    st_dir = np.ones(len(d), dtype=int)
+    fub = ub.copy()
+    flb = lb.copy()
+    for i in range(1, len(d)):
+        if np.isnan(ub[i]):
+            continue
+        fub[i] = ub[i] if (np.isnan(fub[i - 1]) or ub[i] < fub[i - 1] or cv[i - 1] > fub[i - 1]) else fub[i - 1]
+        flb[i] = lb[i] if (np.isnan(flb[i - 1]) or lb[i] > flb[i - 1] or cv[i - 1] < flb[i - 1]) else flb[i - 1]
+        if st_dir[i - 1] == 1:
+            st_dir[i] = -1 if cv[i] < flb[i] else 1
+        else:
+            st_dir[i] = 1 if cv[i] > fub[i] else -1
+    d["supertrend_dir"] = st_dir
+    d["supertrend_val"] = np.where(st_dir == 1, flb, fub)
+
+    # ADX(14)
+    up_move = high.diff()
+    dn_move = -low.diff()
+    plus_dm = np.where((up_move > dn_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((dn_move > up_move) & (dn_move > 0), dn_move, 0.0)
+    plus_di = 100.0 * pd.Series(plus_dm, index=d.index).rolling(14).mean() / d["atr14"].replace(0, np.nan)
+    minus_di = 100.0 * pd.Series(minus_dm, index=d.index).rolling(14).mean() / d["atr14"].replace(0, np.nan)
+    dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    d["adx14"] = dx.rolling(14).mean()
+
+    # LazyBear Squeeze Momentum (BB 20,2 inside Keltner 20,1.5 + Donchian/SMA momentum)
+    kc_u = bb_mid + 1.5 * tr.rolling(20).mean()
+    kc_l = bb_mid - 1.5 * tr.rolling(20).mean()
+    d["sqz_on"] = (d["bb_upper"] < kc_u) & (d["bb_lower"] > kc_l)
+    mid_donch = (high.rolling(20).max() + low.rolling(20).min()) / 2.0
+    d["sqz_mom"] = close - (mid_donch + bb_mid) / 2.0
+
+    # Institutional Rolling 20-bar VWAP + EMA200
+    tp = (high + low + close) / 3.0
+    d["vwap20"] = (tp * vol).rolling(20).sum() / vol.rolling(20).sum().replace(0, np.nan)
+    d["ema200"] = close.ewm(span=200, adjust=False).mean()
+
     return d
 
 
@@ -158,6 +205,9 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
     alpha = detect_high_wr_alpha(df)
     if alpha.get("text"):
         signals.append(alpha["text"])
+    tv_pro = summarize_tv_pro(df)
+    if tv_pro.get("text"):
+        signals.append(tv_pro["text"])
 
     return {
         "price": round(price, 10),
@@ -178,8 +228,54 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
         "reversal_123": detect_123_reversal(df),
         "chip": chip,
         "alpha": alpha,
+        "tv_pro": tv_pro,
         "bias": bias,
         "signals": signals,
+    }
+
+
+def summarize_tv_pro(df: pd.DataFrame) -> Dict[str, Any]:
+    """Summarize TradingView's top-rated pro indicators on the last closed bar:
+    Supertrend(10,3), ADX(14), LazyBear Squeeze Momentum, Rolling VWAP(20), EMA(200), and ATR(14)%.
+    """
+    if df is None or len(df) < 30 or "supertrend_dir" not in df.columns:
+        return {"st_dir": 0, "adx": None, "sqz_on": False, "sqz_turn": "neutral", "vwap": None, "atr_pct": None, "text": ""}
+    cur = df.iloc[-2]  # last closed bar
+    prev = df.iloc[-3]
+    px = float(cur["close"])
+    st_dir = int(cur.get("supertrend_dir") or 0)
+    adx = float(cur["adx14"]) if pd.notna(cur.get("adx14")) else None
+    sqz_on = bool(cur.get("sqz_on")) if pd.notna(cur.get("sqz_on")) else False
+    sqz_c = float(cur["sqz_mom"]) if pd.notna(cur.get("sqz_mom")) else None
+    sqz_p = float(prev["sqz_mom"]) if pd.notna(prev.get("sqz_mom")) else None
+    sqz_turn = "neutral"
+    if sqz_c is not None and sqz_p is not None:
+        sqz_turn = "bullish" if sqz_c > sqz_p else "bearish"
+    vwap = float(cur["vwap20"]) if pd.notna(cur.get("vwap20")) else None
+    ema200 = float(cur["ema200"]) if pd.notna(cur.get("ema200")) else None
+    atr = float(cur["atr14"]) if pd.notna(cur.get("atr14")) else None
+    atr_pct = round(atr / px * 100.0, 2) if (atr and px > 0) else None
+    vwap_bias = "bullish" if (vwap and px >= vwap) else ("bearish" if (vwap and px < vwap) else "neutral")
+
+    parts = [f"Supertrend({'多' if st_dir == 1 else '空'})"]
+    if adx is not None:
+        parts.append(f"ADX={adx:.1f}({'強趨勢' if adx >= 20 else '弱震盪'})")
+    parts.append(f"LazyBear擠壓({'蓄勢壓縮中' if sqz_on else '動能釋放'}/{('轉強' if sqz_turn == 'bullish' else '轉弱')})")
+    if vwap:
+        parts.append(f"VWAP({vwap:.4f}/{'站上' if px >= vwap else '跌破'})")
+    if atr_pct is not None:
+        parts.append(f"ATR波動={atr_pct}%")
+
+    return {
+        "st_dir": st_dir,
+        "adx": round(adx, 1) if adx is not None else None,
+        "sqz_on": sqz_on,
+        "sqz_turn": sqz_turn,
+        "vwap": round(vwap, 10) if vwap else None,
+        "vwap_bias": vwap_bias,
+        "ema200": round(ema200, 10) if ema200 else None,
+        "atr_pct": atr_pct,
+        "text": "TradingView專業指標：" + "｜".join(parts),
     }
 
 

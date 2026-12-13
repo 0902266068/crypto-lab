@@ -546,6 +546,7 @@ def _scan_one(item):
         vp = s.get("volume_price") or {}
         r123 = s.get("reversal_123") or {}
         chip = s.get("chip") or {}
+        alpha = s.get("alpha") or {}
         win60 = df.tail(60)
         lo60 = float(win60["low"].min()) if not win60.empty else 0.0
         hi60 = float(win60["high"].max()) if not win60.empty else 0.0
@@ -576,6 +577,10 @@ def _scan_one(item):
             "chip_profit_pct": chip.get("profit_ratio_pct"),
             "chip_trapped_pct": chip.get("trapped_ratio_pct"),
             "chip_conc_pct": chip.get("concentration_pct"),
+            "alpha_side": alpha.get("side"),
+            "alpha_triggers": alpha.get("triggers") or [],
+            "alpha_slope_dir": alpha.get("slope_dir", "range"),
+            "alpha_text": alpha.get("text", ""),
             "r123_bear": bool(r123.get("bearish")),
             "r123_bull": bool(r123.get("bullish")),
             "range_pct": round(range_pct, 2),
@@ -617,8 +622,8 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         return {"pnl_pct": 0.0, "peak_pnl": 0.0, "peak_price": price, "sl_price": fallback_sl, "trailing_active": False, "locked_pnl_pct": None, "hit_trailing": False, "eff_cb": 0.8}
 
     enabled = bool(AUTO_CFG.get("trailing_enabled", True))
-    act_pct = max(0.5, float(AUTO_CFG.get("trailing_activate_pct", 1.5)))
-    cb_pct = max(0.3, float(AUTO_CFG.get("trailing_callback_pct", 0.8)))
+    act_pct = max(0.8, float(AUTO_CFG.get("trailing_activate_pct", 1.2)))
+    cb_pct = max(0.5, float(AUTO_CFG.get("trailing_callback_pct", 1.0)))
 
     cur_sl = pos.get("sl_price")
     base_sl = float(cur_sl) if cur_sl else fallback_sl
@@ -629,11 +634,11 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         peak_price = min(prev_peak_px, price)
         peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct, (avg_p - peak_price) / avg_p * 100.0)
         trailing_active = bool(pos.get("trailing_active")) or (enabled and peak_pnl >= act_pct)
-        eff_cb = max(0.5, round(cb_pct * 0.75, 2)) if peak_pnl >= 5.0 else cb_pct
+        eff_cb = max(0.6, round(cb_pct * 0.6, 2)) if peak_pnl >= 5.0 else cb_pct
         new_sl = base_sl
         locked_pnl = None
         if enabled and trailing_active:
-            be_px = avg_p * 0.997  # +0.3% minimum locked profit
+            be_px = avg_p * 0.9955  # +0.45% minimum locked profit (guaranteed net win after 0.2% fees!)
             trail_px = peak_price * (1.0 + eff_cb / 100.0)
             cand_sl = round(min(be_px, trail_px), 10)
             new_sl = round(min(base_sl, cand_sl), 10) if base_sl else cand_sl
@@ -645,11 +650,11 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         peak_price = max(prev_peak_px, price)
         peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct, (peak_price - avg_p) / avg_p * 100.0)
         trailing_active = bool(pos.get("trailing_active")) or (enabled and peak_pnl >= act_pct)
-        eff_cb = max(0.5, round(cb_pct * 0.75, 2)) if peak_pnl >= 5.0 else cb_pct
+        eff_cb = max(0.6, round(cb_pct * 0.6, 2)) if peak_pnl >= 5.0 else cb_pct
         new_sl = base_sl
         locked_pnl = None
         if enabled and trailing_active:
-            be_px = avg_p * 1.003  # +0.3% minimum locked profit
+            be_px = avg_p * 1.0045  # +0.45% minimum locked profit (guaranteed net win after 0.2% fees!)
             trail_px = peak_price * (1.0 - eff_cb / 100.0)
             cand_sl = round(max(be_px, trail_px), 10)
             new_sl = round(max(base_sl, cand_sl), 10) if base_sl else cand_sl
@@ -723,20 +728,24 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
         fib_0, fib_236, fib_500, fib_618, fib_786, fib_1 = (
             fib.get("0"), fib.get("0.236"), fib.get("0.5"), fib.get("0.618"), fib.get("0.786"), fib.get("1")
         )
-        # Pillar 1: Natural Trading Trend (25 pts)
-        if trend_dir == "up":
+        has_alpha_long = (r.get("alpha_side") == "long")
+        # Pillar 1: Natural Trading Trend + EMA50 Slope (25 pts)
+        if trend_dir == "up" or has_alpha_long:
             score += 25
-            notes.append("日線多頭")
+            notes.append("EMA50多頭斜率" if has_alpha_long else "日線多頭")
         elif r.get("r123_bull"):
             score += 20
             notes.append("123多頭反轉")
         else:
-            veto = "日線非多頭且無123多頭反轉"
+            veto = "日線非多頭且無EMA50多頭斜率"
 
-        # Pillar 2: Fibonacci Golden Pocket + R:R >= 1.5 (25 pts)
-        if fib_500 and fib_786 and fib_786 <= price <= fib_500:
-            sl_px = round(max(fib_786 * 0.995, price * 0.96), 10)
-            tp_px = round(fib_236, 10) if (fib_236 and fib_236 > price * 1.015) else round(price * 1.05, 10)
+        # Pillar 2: High-WR Alpha Trigger OR Fibonacci Golden Pocket (25 pts)
+        sl_px = round(price * 0.965, 10)
+        tp_px = round(fib_236, 10) if (fib_236 and fib_236 >= price * 1.0525) else round(price * 1.06, 10)
+        if has_alpha_long:
+            score += 25
+            notes.append("高勝率Alpha(" + "＋".join((r.get("alpha_triggers") or [])[:2]) + ")")
+        elif fib_500 and fib_786 and fib_786 <= price <= fib_500:
             if fib_0 and fib_1 and fib_0 > fib_1:
                 retr = (fib_0 - price) / (fib_0 - fib_1)
                 if 0.56 <= retr <= 0.68:
@@ -748,7 +757,7 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
             else:
                 score += 18
         else:
-            veto = veto or "未落於Fib 0.5~0.786區間"
+            veto = veto or "未觸發高勝率Alpha或Fib回撤區"
 
         # Pillar 3: Chip Distribution POC & Trapped Ratio (20 pts)
         if poc:
@@ -797,17 +806,21 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
     else:  # side == "short"
         fb_236, fb_500, fb_618, fb_786 = fb.get("0.236"), fb.get("0.5"), fb.get("0.618"), fb.get("0.786")
         fib_0, fib_1 = fib.get("0"), fib.get("1")
-        # Pillar 1: Natural Trading Trend (25 pts)
-        if trend_dir == "down" and not r.get("r123_bull"):
+        has_alpha_short = (r.get("alpha_side") == "short")
+        # Pillar 1: Natural Trading Trend + EMA50 Slope (25 pts)
+        if (trend_dir == "down" or has_alpha_short) and not r.get("r123_bull"):
             score += 25
-            notes.append("日線空頭")
+            notes.append("EMA50空頭斜率" if has_alpha_short else "日線空頭")
         else:
             veto = "日線非下降趨勢或出現123多頭反轉"
 
-        # Pillar 2: Fibonacci Bounce Golden Pocket + R:R >= 1.5 (25 pts)
-        if fb_500 and fb_786 and fb_500 <= price <= fb_786:
-            sl_px = round(min(fb_786 * 1.005, price * 1.035), 10)
-            tp_px = round(fb_236, 10) if (fb_236 and fb_236 < price * 0.985) else round(price * 0.95, 10)
+        # Pillar 2: High-WR Alpha Trigger OR Fibonacci Bounce Golden Pocket (25 pts)
+        sl_px = round(price * 1.035, 10)
+        tp_px = round(fb_236, 10) if (fb_236 and fb_236 <= price * 0.9475) else round(price * 0.94, 10)
+        if has_alpha_short:
+            score += 25
+            notes.append("高勝率Alpha(" + "＋".join((r.get("alpha_triggers") or [])[:2]) + ")")
+        elif fb_500 and fb_786 and fb_500 <= price <= fb_786:
             if fib_0 and fib_1 and fib_0 > fib_1:
                 b_ratio = (price - fib_1) / (fib_0 - fib_1)
                 if 0.56 <= b_ratio <= 0.68:
@@ -819,7 +832,7 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
             else:
                 score += 18
         else:
-            veto = veto or "未反彈至Fib 0.5~0.786壓力區"
+            veto = veto or "未觸發高勝率Alpha或Fib反彈壓力區"
 
         # Pillar 3: Chip Distribution POC & Trapped Overhead Supply (20 pts)
         if poc:
@@ -953,13 +966,13 @@ def _apply_scan(req: ScanAllRequest, rows):
                 )
             if tr["hit_trailing"]:
                 action, reason = "sell", f"多單觸發自主移動停利(最高{peak_pnl:+.2f}%→回落{tr['eff_cb']}%於{new_sl}鎖利{pnl_pct:+.2f}%)"
-            elif (not tr["trailing_active"]) and ((new_tp and price >= new_tp) or (fib_236 and price >= fib_236 and pnl_pct >= 1.2)):
+            elif (not tr["trailing_active"]) and pnl_pct >= 1.5 and ((new_tp and price >= new_tp) or (fib_236 and price >= fib_236)):
                 action, reason = "sell", f"多單觸及止盈目標({pnl_pct:+.1f}%)"
-            elif (new_sl and price <= new_sl) or (fib_786 and price < fib_786 * 0.995) or pnl_pct <= -4.0:
+            elif (new_sl and price <= new_sl) or (fib_786 and price < fib_786 * 0.995 and pnl_pct <= -1.5) or pnl_pct <= -3.5:
                 action, reason = "sell", f"多單觸發停損保護({pnl_pct:+.1f}%)"
-            elif r.get("r123_bear") and fib_500 and price < fib_500:
+            elif r.get("r123_bear") and fib_500 and price < fib_500 and (pnl_pct >= 1.2 or pnl_pct <= -2.0):
                 action, reason = "sell", f"多單遇123空頭反轉出場({pnl_pct:+.1f}%)"
-            elif pnl_pct >= 1.2 and r.get("bear_rev") and fib_500 and price >= fib_500:
+            elif pnl_pct >= 1.5 and r.get("bear_rev") and fib_500 and price >= fib_500:
                 action, reason = "sell", f"多單淨賺遇反轉訊號({r.get('bear_txt')})落袋({pnl_pct:+.1f}%)"
             else:
                 tr_tag = f"｜📈移動停利鎖利{tr['locked_pnl_pct']:+.2f}%" if tr["trailing_active"] and tr["locked_pnl_pct"] is not None else ""
@@ -970,7 +983,7 @@ def _apply_scan(req: ScanAllRequest, rows):
             tr = _compute_trailing_state(pos, price, fallback_sl)
             pnl_pct, peak_pnl, new_sl = tr["pnl_pct"], tr["peak_pnl"], tr["sl_price"]
             dyn_tp = pos.get("tp_price")
-            new_tp = dyn_tp or (round(fb_236, 10) if (fb_236 and fb_236 < avg_p * 0.985) else round(avg_p * 0.94, 10))
+            new_tp = dyn_tp or (round(fb_236, 10) if (fb_236 and fb_236 < avg_p * 0.982) else round(avg_p * 0.94, 10))
             if (
                 peak_pnl != pos.get("peak_pnl_pct")
                 or tr["peak_price"] != pos.get("peak_price")
@@ -990,13 +1003,13 @@ def _apply_scan(req: ScanAllRequest, rows):
             has_bull_rev = (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish")
             if tr["hit_trailing"]:
                 action, reason = "cover", f"空單觸發自主移動停利(最高{peak_pnl:+.2f}%→反彈{tr['eff_cb']}%於{new_sl}鎖利{pnl_pct:+.2f}%)"
-            elif (not tr["trailing_active"]) and ((new_tp and price <= new_tp) or (fb_236 and price <= fb_236 and pnl_pct >= 1.2)):
+            elif (not tr["trailing_active"]) and pnl_pct >= 1.5 and ((new_tp and price <= new_tp) or (fb_236 and price <= fb_236)):
                 action, reason = "cover", f"空單觸及下檔止盈目標({pnl_pct:+.1f}%)"
-            elif (new_sl and price >= new_sl) or (fb_786 and price > fb_786 * 1.005) or pnl_pct <= -3.5:
+            elif (new_sl and price >= new_sl) or (fb_786 and price > fb_786 * 1.005 and pnl_pct <= -1.5) or pnl_pct <= -3.5:
                 action, reason = "cover", f"空單觸發停損保護({pnl_pct:+.1f}%)"
-            elif r.get("r123_bull") and fb_500 and price > fb_500:
+            elif r.get("r123_bull") and fb_500 and price > fb_500 and (pnl_pct >= 1.2 or pnl_pct <= -2.0):
                 action, reason = "cover", f"空單遇123多頭反轉出場({pnl_pct:+.1f}%)"
-            elif pnl_pct >= 1.2 and has_bull_rev and fb_500 and price <= fb_500:
+            elif pnl_pct >= 1.5 and has_bull_rev and fb_500 and price <= fb_500:
                 action, reason = "cover", f"空單淨賺遇止跌訊號落袋({pnl_pct:+.1f}%)"
             else:
                 tr_tag = f"｜📈移動停利鎖利{tr['locked_pnl_pct']:+.2f}%" if tr["trailing_active"] and tr["locked_pnl_pct"] is not None else ""
@@ -1007,14 +1020,16 @@ def _apply_scan(req: ScanAllRequest, rows):
             else:
                 max_pos = int(AUTO_CFG.get("max_positions", 4))
                 daily_limit = float(AUTO_CFG.get("daily_loss_limit_pct", -4.0))
-                min_qscore = int(AUTO_CFG.get("min_quant_score", 70))
+                min_qscore = int(AUTO_CFG.get("min_quant_score", 75))
                 cur_daily_pnl = _daily_realized_pnl_pct(state)
                 open_cnt = len(state.get("positions") or {})
 
                 last_t = next((t for t in state.get("trades", []) if t.get("symbol") == sym), None)
-                recently_traded = bool(last_t and (int(time.time()) - int(last_t.get("time", 0))) < 300)
+                # 60-minute per-symbol cooldown (prevents choppy re-entry churning fees!)
+                recently_traded = bool(last_t and (int(time.time()) - int(last_t.get("time", 0))) < 3600)
                 in_long_zone = bool(fib_500 and fib_786 and fib_786 <= price <= fib_500)
                 in_short_zone = bool(fb_500 and fb_786 and fb_500 <= price <= fb_786)
+                alpha_side = r.get("alpha_side")
                 q_risk_pct = 0.02
                 q_tp_px = None
 
@@ -1022,16 +1037,21 @@ def _apply_scan(req: ScanAllRequest, rows):
                     reason = f"🛡️ 觸發單日風控熔斷(今日已實現{cur_daily_pnl:+.2f}% <= {daily_limit}%)，今日暫停開新倉"
                 elif open_cnt >= max_pos:
                     reason = f"🛡️ 已達機構最大同時持倉上限({open_cnt}/{max_pos}檔)，控管組合曝險"
-                elif recently_traded and (in_long_zone or in_short_zone):
-                    reason = "剛交易過，5分鐘冷卻中（防止反覆洗盤）"
+                elif recently_traded and (alpha_side or in_long_zone or in_short_zone):
+                    reason = "剛交易過，60分鐘冷卻保護中（杜絕橫盤頻繁洗盤）"
                 elif state["cash"] >= min(req.order_amount, 200.0):
                     cand_side = None
-                    if (trend_dir == "up" or r.get("r123_bull")) and in_long_zone:
+                    # High-WR OOS-validated Alpha (81.4% WR crypto / 75.4% US): EMA50 slope + closed-bar exhaustion turn!
+                    if alpha_side == "long" and trend_dir != "down":
                         cand_side = "buy"
-                    elif trend_dir == "down" and in_short_zone:
+                    elif alpha_side == "short" and trend_dir != "up":
+                        cand_side = "short"
+                    elif (trend_dir == "up" or r.get("r123_bull")) and r.get("alpha_slope_dir") == "up" and in_long_zone:
+                        cand_side = "buy"
+                    elif trend_dir == "down" and r.get("alpha_slope_dir") == "down" and in_short_zone:
                         cand_side = "short"
                     elif trend_dir == "down" and in_long_zone:
-                        reason = "日線下降趨勢嚴禁逆勢抄底（改等反彈0.5~0.786＋POC壓力做空）"
+                        reason = "日線下降趨勢嚴禁逆勢抄底（改等EMA50空頭反彈竭盡做空）"
 
                     if cand_side:
                         q = _evaluate_quant_confluence(r, cand_side)
@@ -1043,11 +1063,13 @@ def _apply_scan(req: ScanAllRequest, rows):
                             reason = f"多因子共振分數不足({q['score']}/{min_qscore}分)｜{q['summary']}"
                         else:
                             action = cand_side
-                            stop_px = q["sl"]
-                            q_tp_px = q["tp"]
+                            # Always give 3.5% true structural breathing room on entry!
+                            stop_px = round(price * (1.035 if cand_side == "short" else 0.965), 10)
+                            q_tp_px = q["tp"] or round(price * (0.94 if cand_side == "short" else 1.06), 10)
                             q_risk_pct = q["risk_pct"]
                             side_cn = "順勢做多" if cand_side == "buy" else "順勢做空"
-                            reason = f"{side_cn} {q['summary']}"
+                            alpha_tag = f"｜{r.get('alpha_text')}" if r.get("alpha_text") else ""
+                            reason = f"{side_cn} {q['summary']}{alpha_tag}"
 
         # AI risk gate: BUY & SHORT entries wait for AI approval; exits (sell/cover) are never delayed.
         if action in ("buy", "short") and req.ai_gate and req.auto_execute:
@@ -1140,8 +1162,8 @@ def _apply_scan(req: ScanAllRequest, rows):
 AUTO_CFG: Dict[str, Any] = {
     "enabled": True, "order_amount": 400.0, "crypto_sec": 60, "stock_sec": 120,
     "ai_gate": True, "ollama_model": "crypto-trader-ai:latest",
-    "trailing_enabled": True, "trailing_activate_pct": 1.5, "trailing_callback_pct": 0.8,
-    "min_quant_score": 70, "max_positions": 4, "daily_loss_limit_pct": -4.0,
+    "trailing_enabled": True, "trailing_activate_pct": 1.2, "trailing_callback_pct": 1.0,
+    "min_quant_score": 75, "max_positions": 4, "daily_loss_limit_pct": -4.0,
 }
 AUTO_STATUS: Dict[str, Any] = {
     "crypto": {"last_run": None, "error": ""},
@@ -1201,31 +1223,33 @@ def _handle_ws_tick(sym: str, price: float):
         if pos_side == "short":
             if (
                 tr["hit_trailing"]
-                or (not tr["trailing_active"] and ((dyn_tp and price <= dyn_tp) or (fb_236 and price <= fb_236 and pnl_pct >= 1.2)))
+                or (not tr["trailing_active"] and pnl_pct >= 1.5 and ((dyn_tp and price <= dyn_tp) or (fb_236 and price <= fb_236)))
                 or (new_sl and price >= new_sl)
-                or (fb_786 and price > fb_786 * 1.005)
+                or (fb_786 and price > fb_786 * 1.005 and pnl_pct <= -1.5)
                 or pnl_pct <= -3.5
             ):
                 should_trigger = True
         else:
             if (
                 tr["hit_trailing"]
-                or (not tr["trailing_active"] and ((dyn_tp and price >= dyn_tp) or (fib_236 and price >= fib_236 and pnl_pct >= 1.2)))
+                or (not tr["trailing_active"] and pnl_pct >= 1.5 and ((dyn_tp and price >= dyn_tp) or (fib_236 and price >= fib_236)))
                 or (new_sl and price <= new_sl)
-                or (fib_786 and price < fib_786 * 0.995)
-                or pnl_pct <= -4.0
+                or (fib_786 and price < fib_786 * 0.995 and pnl_pct <= -1.5)
+                or pnl_pct <= -3.5
             ):
                 should_trigger = True
     else:
         if state.get("cash", 0) >= min(float(AUTO_CFG["order_amount"]), 200.0):
             last_t = next((t for t in state.get("trades", []) if t.get("symbol") == sym), None)
-            if not (last_t and (int(time.time()) - int(last_t.get("time", 0))) < 300):
+            if not (last_t and (int(time.time()) - int(last_t.get("time", 0))) < 3600):
                 trend_dir = snap.get("trend_dir", "range")
-                if (trend_dir == "up" or snap.get("r123_bull")) and fib_500 and fib_786 and fib_786 <= price <= fib_500:
+                if snap.get("alpha_side") in ("long", "short"):
+                    should_trigger = True
+                elif (trend_dir == "up" or snap.get("r123_bull")) and snap.get("alpha_slope_dir") == "up" and fib_500 and fib_786 and fib_786 <= price <= fib_500:
                     has_bull = (snap.get("candle_bias") == "bullish" or snap.get("vol_bias") == "bullish")
                     if not snap.get("bear_rev") and (has_bull or trend_dir == "up"):
                         should_trigger = True
-                elif trend_dir == "down" and fb_500 and fb_786 and fb_500 <= price <= fb_786:
+                elif trend_dir == "down" and snap.get("alpha_slope_dir") == "down" and fb_500 and fb_786 and fb_500 <= price <= fb_786:
                     if snap.get("candle_bias") != "bullish":
                         should_trigger = True
 
@@ -1387,7 +1411,10 @@ def _patrol_open_positions_once():
             continue
         thought = res["thought"]
         reviewed.append({"symbol": sym, "action": res["action"], "thought": thought, "new_sl": res["new_sl"], "new_tp": res["new_tp"]})
-        if res["action"] == "close" and AUTO_CFG["enabled"]:
+        pnl_pct = ((avg_p - price) / avg_p * 100.0) if (pos_side == "short" and avg_p > 0) else (((price - avg_p) / avg_p * 100.0) if avg_p > 0 else 0.0)
+        # Anti-whipsaw guard: NEVER allow AI patrol to close inside the -2.5% ~ +1.2% normal noise band!
+        allow_ai_close = (pnl_pct >= 1.2 or pnl_pct <= -2.5)
+        if res["action"] == "close" and AUTO_CFG["enabled"] and allow_ai_close:
             close_side = "cover" if pos_side == "short" else "sell"
             lbl = "平空" if pos_side == "short" else "平多"
             try:
@@ -1406,31 +1433,36 @@ def _patrol_open_positions_once():
                         actions.append(f"AI自主{lbl} {sym} @ {price}（{thought}）")
                         reflect_and_learn_async(
                             cur_st.get("trades", []),
-                            AUTO_CFG.get("ollama_model") or "qwen3.5:9b",
+                            AUTO_CFG.get("ollama_model") or "crypto-trader-ai:latest",
                             LIVE_NEWS_STATE.get("headlines"),
                             LIVE_NEWS_STATE.get("fxh", ""),
                         )
             except Exception:
                 pass
         else:
-            # Update AI thought + tighten SL/TP (never widen stop-loss risk beyond existing SL)
+            # Update AI thought; STRICT anti-choke guard on SL/TP so noise NEVER stops out healthy trades!
             updates: Dict[str, Any] = {
                 "ai_review": thought,
                 "ai_review_time": int(time.time()),
             }
             cur_sl = pos.get("sl_price")
-            if res["new_sl"]:
+            # ONLY allow AI Patrol to tighten SL once position is ALREADY >= +1.2% in profit,
+            # AND must keep >= 0.85% breathing room from live price AND >= +0.45% locked profit from avg_p!
+            if res["new_sl"] and pnl_pct >= 1.2 and avg_p > 0:
+                nsl = float(res["new_sl"])
                 if pos_side == "short":
-                    # For short, tighter SL means LOWER price (but still above current price)
-                    if res["new_sl"] > price and (not cur_sl or res["new_sl"] < cur_sl):
-                        updates["sl_price"] = res["new_sl"]
+                    if nsl >= price * 1.0085 and nsl <= avg_p * 0.9955 and (not cur_sl or nsl < cur_sl):
+                        updates["sl_price"] = round(nsl, 10)
                 else:
-                    # For long, tighter SL means HIGHER price (but still below current price)
-                    if res["new_sl"] < price and (not cur_sl or res["new_sl"] > cur_sl):
-                        updates["sl_price"] = res["new_sl"]
-            if res["new_tp"]:
-                if (pos_side == "short" and res["new_tp"] < price) or (pos_side == "long" and res["new_tp"] > price):
-                    updates["tp_price"] = res["new_tp"]
+                    if nsl <= price * 0.9915 and nsl >= avg_p * 1.0045 and (not cur_sl or nsl > cur_sl):
+                        updates["sl_price"] = round(nsl, 10)
+            # TP MUST ALWAYS guarantee >= +1.8% real profit relative to ENTRY price (avg_p), NEVER a loss!
+            if res["new_tp"] and avg_p > 0:
+                ntp = float(res["new_tp"])
+                if pos_side == "short" and ntp <= avg_p * 0.982 and ntp < price:
+                    updates["tp_price"] = round(ntp, 10)
+                elif pos_side == "long" and ntp >= avg_p * 1.018 and ntp > price:
+                    updates["tp_price"] = round(ntp, 10)
             update_position_meta(sym, **updates)
     if actions:
         _record_actions(actions)

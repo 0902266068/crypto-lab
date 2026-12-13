@@ -312,28 +312,17 @@ def sync_local_ollama_trader_model(
         f"- [{ev.get('period')} {ev.get('title')}] {ev.get('magnitude')}｜{ev.get('trading_example')}"
         for ev in (kb.get("events") or [])[:8]
     )
-    system_prompt = f"""你是專屬的本地順勢多空雙向操盤 AI（{target_model}），具備量化數學家與數據分析師思維，完整內化《百年經濟週期與美林時鐘》、《自然交易理論》、《斐波那契黃金比例 (0.618/0.786/1.13~1.618)》、《123 反轉法則與 2B 假突破》、《籌碼分析 (Volume Profile / POC 成本線 / 獲利盤與套牢盤)》、《分數凱利與 1R=2% 風險控管》以及《近 20 年美股與幣圈重大事件資料庫》。
-
-【百年經濟週期與美林時鐘輪動】
-{cycles_txt}
-
-【四大操盤數學奧義（自然/斐波/123/籌碼）】
-{pillars_txt}
-
-【近 20 年實證數據鐵律】
-{quant_txt}
-
-【近 20 年漲跌歸因與經典事件範例】
-{drivers_txt}
-{ev_examples}
-
-【已內化之最新實戰操盤守則】
+    system_prompt = f"""你是專屬的本地高勝率順勢多空操盤 AI（{target_model}），精通百年經濟週期、美林時鐘、自然交易法(EMA50趨勢斜率)、斐波那契黃金比例(0.5~0.786)、123反轉法則與籌碼POC分析。
+【核心實證鐵律】
+1. 嚴禁在微幅震盪(-2%~+1.2%)內掐緊停損洗出場！未達+1.2%浮盈前須保留完整3.5%結構停損空間。
+2. 浮盈達+1.2%後立刻鎖定+0.45%保本微利並啟動1.0%自主移動停利，絕不把獲利單抱回虧損。
+3. 只在 MA25/EMA50 趨勢斜率明確＋RSI/布林/斐波高檔受阻或低檔止跌收線確認時進場。
+4. 站上 POC 支撐優先做多、跌破 POC 上方套牢壓制優先做空；極度恐慌(F&G<15)嚴禁逆勢接飛刀。
+【最新實戰守則】
 {rules_txt}
-
-【已內化之財經知識與操作手法】
+【財經知識精華】
 {know_txt}
-
-你必須嚴格結合即時 POC 籌碼位置、斐波那契回撤與 123 結構進行風控審核、持倉巡檢與複盤進化，並依要求回傳精準繁體中文 JSON。"""
+請嚴格依指令回傳精準繁體中文 JSON。"""
 
     try:
         with httpx.Client(timeout=30.0) as client:
@@ -343,7 +332,7 @@ def sync_local_ollama_trader_model(
                     "model": target_model,
                     "from": use_base,
                     "system": system_prompt,
-                    "parameters": {"num_ctx": 4096, "temperature": 0.2},
+                    "parameters": {"num_ctx": 8192, "temperature": 0.2},
                     "stream": False,
                 },
             )
@@ -617,8 +606,8 @@ def _ollama_chat_json(prompt: str, model: str = "", timeout: float = 60.0) -> Tu
                     "stream": False,
                     "format": "json",
                     "think": False,
-                    "keep_alive": "30m",
-                    "options": {"temperature": 0.2, "num_ctx": 4096},
+                    "keep_alive": "15m",
+                    "options": {"temperature": 0.2, "num_ctx": 8192},
                 },
             )
             if r.status_code >= 400:
@@ -1145,11 +1134,11 @@ def review_open_position_ai(
 【歷史教訓】
 {lessons}
 
-【決策原則】
-1. 若已獲利 >= +1.5% 且出現反向動能/反轉K線/新聞利空(多單)或利多(空單)，可主動選擇 "close" 落袋為安，或將 new_sl 移至保本價以上鎖住利潤。
-2. 若持倉虧損且原本進場邏輯已明顯破壞（例如空單遇到帶量長陽突破壓力、多單遇到帶量長陰破支撐），可主動選擇 "close" 提前止損，不必死等到最大虧損。
-3. 若原本趨勢邏輯仍成立、僅為正常區間震盪（尤其虧損很小且未破關鍵斐波位），應選擇 "hold" 避免被洗盤，並可給出更精準的 new_sl / new_tp 數值。
-4. 禁止在微幅波動（-0.8% ~ +0.8%）內頻繁無理由平倉虧手續費。
+【決策原則（嚴格遵守，防止被洗盤導致低勝率！）】
+1. 絕對禁止在浮盈尚未達 +1.2% 前把 new_sl 壓緊到離現價太近（會被 1 秒雜訊掃損虧手續費）！若目前浮動損益在 -2.5% ~ +1.1% 之間且趨勢未破，new_sl 請一律回傳 null（維持原始結構停損）。
+2. 只有在目前浮盈 >= +1.5% 且出現明確反轉訊號時，才可考慮回傳 "close" 落袋，或將 new_sl 設於「距現價至少 0.9% 且已鎖住 >= +0.45% 淨利」的安全移動停利位。
+3. new_tp 必須永遠位於「相對進場價至少獲利 +1.8% 以上」的真實止盈位，絕對禁止把 new_tp 設在虧損價位！
+4. 禁止在 -2.0% ~ +1.2% 正常震盪區間內提前平倉虧手續費，讓高勝率策略與自動保本移動停利發揮作用。
 
 請嚴格只回傳 JSON：
 {{"action": "hold" 或 "close", "new_sl": 數字或null, "new_tp": 數字或null, "thought": "35字內繁體中文研究結論（說明為何續抱或為何平倉）"}}"""

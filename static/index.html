@@ -177,9 +177,9 @@
             <input type="checkbox" id="trail-chk" checked> 📈 自主移動停利
           </label>
           <span style="font-size:11px; color:var(--muted);">啟動%</span>
-          <input id="trail-act" type="number" step="0.1" min="0.5" value="1.5" style="width:48px; padding:2px 4px; font-size:12px;" title="浮盈達幾%啟動移動停利" />
+          <input id="trail-act" type="number" step="0.1" min="0.8" value="1.2" style="width:48px; padding:2px 4px; font-size:12px;" title="浮盈達幾%啟動保本+移動停利" />
           <span style="font-size:11px; color:var(--muted);">回撤%</span>
-          <input id="trail-cb" type="number" step="0.1" min="0.3" value="0.8" style="width:48px; padding:2px 4px; font-size:12px;" title="從最高點回撤幾%自動平倉落袋" />
+          <input id="trail-cb" type="number" step="0.1" min="0.5" value="1.0" style="width:48px; padding:2px 4px; font-size:12px;" title="從最高點回撤幾%自動平倉落袋" />
           <select id="gate-model" style="max-width:140px;" title="Ollama 模型"><option value="">(自動選第一個模型)</option></select>
           <button class="ghost" id="scan-refresh-btn">更新全市場</button>
           <button class="primary" id="scan-ai-btn">🤖 AI 全市場掃描並模擬操盤</button>

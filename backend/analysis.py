@@ -208,6 +208,9 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
     tv_pro = summarize_tv_pro(df)
     if tv_pro.get("text"):
         signals.append(tv_pro["text"])
+    smc = analyze_smart_money(df)
+    if smc.get("text"):
+        signals.append(smc["text"])
 
     return {
         "price": round(price, 10),
@@ -229,8 +232,183 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
         "chip": chip,
         "alpha": alpha,
         "tv_pro": tv_pro,
+        "smc": smc,
         "bias": bias,
         "signals": signals,
+    }
+
+
+def analyze_smart_money(df: pd.DataFrame, lookback: int = 80) -> Dict[str, Any]:
+    """TradingView Smart Money Concepts (LuxAlgo SMC / ICT) tracker on closed bars:
+      1. Structure: BOS (Break of Structure) & CHoCH (Change of Character) via confirmed pivots
+      2. Order Blocks (OB): Unmitigated institutional Bullish & Bearish supply/demand blocks
+      3. Fair Value Gaps (FVG): Open 3-bar price imbalance zones
+      4. Liquidity Sweeps: Stop-hunt wicks piercing prior 20-bar high/low and closing back inside
+      5. Premium / Discount Equilibrium Zone (50% dealing range)
+    """
+    empty = {
+        "bias": "neutral", "structure": "震盪整理", "zone": "均衡區", "zone_pct": 50.0,
+        "bull_ob": None, "bear_ob": None, "in_bull_ob": False, "in_bear_ob": False,
+        "bull_fvg": None, "bear_fvg": None, "in_bull_fvg": False, "in_bear_fvg": False,
+        "liq_sweep": "none", "text": "",
+    }
+    if df is None or len(df) < 30:
+        return empty
+    # Use bars up to the last closed bar (exclude forming bar for zero repaint)
+    win = df.iloc[max(0, len(df) - lookback - 1):-1].reset_index(drop=True)
+    n = len(win)
+    if n < 25:
+        return empty
+
+    o = win["open"].values.astype(float)
+    h = win["high"].values.astype(float)
+    lo = win["low"].values.astype(float)
+    c = win["close"].values.astype(float)
+    cur = float(c[-1])
+    atr = float(np.mean(h[-14:] - lo[-14:])) if n >= 14 else max(cur * 0.01, 1e-9)
+
+    # 1. Premium / Discount Dealing Range (last 60 bars)
+    r_win = min(n, 60)
+    rng_hi = float(np.max(h[-r_win:]))
+    rng_lo = float(np.min(lo[-r_win:]))
+    eq = (rng_hi + rng_lo) / 2.0
+    zone_pct = round(((cur - rng_lo) / (rng_hi - rng_lo) * 100.0), 1) if rng_hi > rng_lo else 50.0
+    zone = "溢價區(利空)" if zone_pct >= 55 else ("折價區(利多)" if zone_pct <= 45 else "均衡中軸區")
+
+    # 2. Confirmed Swing Pivots (left=3, right=3) -> BOS / CHoCH
+    swing_highs: List[tuple] = []
+    swing_lows: List[tuple] = []
+    for i in range(3, n - 3):
+        if h[i] >= np.max(h[i - 3:i + 4]):
+            swing_highs.append((i, float(h[i])))
+        if lo[i] <= np.min(lo[i - 3:i + 4]):
+            swing_lows.append((i, float(lo[i])))
+
+    structure = "區間盤整"
+    struct_bias = "neutral"
+    if len(swing_highs) >= 2 and len(swing_lows) >= 2:
+        prev_sh, last_sh = swing_highs[-2][1], swing_highs[-1][1]
+        prev_sl, last_sl = swing_lows[-2][1], swing_lows[-1][1]
+        if cur > last_sh:
+            if last_sh < prev_sh:
+                structure, struct_bias = f"看多 CHoCH（突破前高 {last_sh:.4f}，空轉多結構翻轉）", "bullish"
+            else:
+                structure, struct_bias = f"看多 BOS（突破結構高點 {last_sh:.4f}，多頭延續）", "bullish"
+        elif cur < last_sl:
+            if last_sl > prev_sl:
+                structure, struct_bias = f"看空 CHoCH（跌破前低 {last_sl:.4f}，多轉空結構翻轉）", "bearish"
+            else:
+                structure, struct_bias = f"看空 BOS（跌破結構低點 {last_sl:.4f}，空頭延續）", "bearish"
+        elif last_sh < prev_sh and last_sl < prev_sl:
+            structure, struct_bias = "空頭結構 (LH/LL)", "bearish"
+        elif last_sh > prev_sh and last_sl > prev_sl:
+            structure, struct_bias = "多頭結構 (HH/HL)", "bullish"
+
+    # 3. Unmitigated Order Blocks (last opposite candle before impulsive >= 1.25*ATR displacement)
+    bull_ob = None
+    bear_ob = None
+    for i in range(n - 2, 2, -1):
+        body = abs(c[i] - o[i])
+        if body < 1.25 * atr:
+            continue
+        if bull_ob is None and c[i] > o[i]:
+            # Find last bearish candle right before impulse
+            for k in range(i - 1, max(0, i - 4), -1):
+                if c[k] < o[k]:
+                    ob_lo, ob_hi = float(lo[k]), float(h[k])
+                    # Unmitigated if subsequent closes haven't broken below ob_lo
+                    if np.min(c[i + 1:]) >= ob_lo * 0.998:
+                        bull_ob = [round(ob_lo, 10), round(ob_hi, 10)]
+                    break
+        if bear_ob is None and c[i] < o[i]:
+            # Find last bullish candle right before drop
+            for k in range(i - 1, max(0, i - 4), -1):
+                if c[k] > o[k]:
+                    ob_lo, ob_hi = float(lo[k]), float(h[k])
+                    # Unmitigated if subsequent closes haven't broken above ob_hi
+                    if np.max(c[i + 1:]) <= ob_hi * 1.002:
+                        bear_ob = [round(ob_lo, 10), round(ob_hi, 10)]
+                    break
+        if bull_ob and bear_ob:
+            break
+
+    # 4. Unmitigated Fair Value Gaps (FVG / 3-candle imbalance)
+    bull_fvg = None
+    bear_fvg = None
+    for i in range(n - 1, 2, -1):
+        if bull_fvg is None and lo[i] > h[i - 2] and (lo[i] - h[i - 2]) >= 0.25 * atr:
+            # Unfilled if later lows stayed above h[i-2]
+            if i == n - 1 or np.min(lo[i + 1:]) > h[i - 2]:
+                bull_fvg = [round(float(h[i - 2]), 10), round(float(lo[i]), 10)]
+        if bear_fvg is None and h[i] < lo[i - 2] and (lo[i - 2] - h[i]) >= 0.25 * atr:
+            if i == n - 1 or np.max(h[i + 1:]) < lo[i - 2]:
+                bear_fvg = [round(float(h[i]), 10), round(float(lo[i - 2]), 10)]
+        if bull_fvg and bear_fvg:
+            break
+
+    # 5. Liquidity Sweep (Stop Hunt) on the last 2 closed bars against prior 20-bar high/low
+    liq_sweep = "none"
+    if n >= 24:
+        prior_hi = float(np.max(h[-22:-2]))
+        prior_lo = float(np.min(lo[-22:-2]))
+        for idx in (-1, -2):
+            if h[idx] > prior_hi and c[idx] < prior_hi:
+                liq_sweep = "bearish_sweep"
+                break
+            if lo[idx] < prior_lo and c[idx] > prior_lo:
+                liq_sweep = "bullish_sweep"
+                break
+
+    in_bull_ob = bool(bull_ob and bull_ob[0] * 0.995 <= cur <= bull_ob[1] * 1.01)
+    in_bear_ob = bool(bear_ob and bear_ob[0] * 0.99 <= cur <= bear_ob[1] * 1.005)
+    in_bull_fvg = bool(bull_fvg and bull_fvg[0] * 0.995 <= cur <= bull_fvg[1] * 1.005)
+    in_bear_fvg = bool(bear_fvg and bear_fvg[0] * 0.995 <= cur <= bear_fvg[1] * 1.005)
+
+    score = 0
+    if struct_bias == "bullish":
+        score += 1
+    elif struct_bias == "bearish":
+        score -= 1
+    if in_bull_ob or in_bull_fvg:
+        score += 1
+    if in_bear_ob or in_bear_fvg:
+        score -= 1
+    if liq_sweep == "bullish_sweep":
+        score += 2
+    elif liq_sweep == "bearish_sweep":
+        score -= 2
+    bias = "bullish" if score >= 1 else ("bearish" if score <= -1 else "neutral")
+
+    parts = [f"結構:{structure}", f"{zone}({zone_pct}%)"]
+    if liq_sweep == "bearish_sweep":
+        parts.append("⚡上方流動性獵殺掃損(極強聰明錢派發空訊)")
+    elif liq_sweep == "bullish_sweep":
+        parts.append("⚡下方流動性獵殺掃損(極強聰明錢吸籌多訊)")
+    if bear_ob:
+        parts.append(f"空頭OB({bear_ob[0]:.4f}~{bear_ob[1]:.4f}){' [已觸及]' if in_bear_ob else ''}")
+    if bull_ob:
+        parts.append(f"多頭OB({bull_ob[0]:.4f}~{bull_ob[1]:.4f}){' [已觸及]' if in_bull_ob else ''}")
+    if bear_fvg:
+        parts.append(f"空頭FVG({bear_fvg[0]:.4f}~{bear_fvg[1]:.4f}){' [回補中]' if in_bear_fvg else ''}")
+    if bull_fvg:
+        parts.append(f"多頭FVG({bull_fvg[0]:.4f}~{bull_fvg[1]:.4f}){' [回補中]' if in_bull_fvg else ''}")
+
+    return {
+        "bias": bias,
+        "structure": structure,
+        "zone": zone,
+        "zone_pct": zone_pct,
+        "equilibrium": round(eq, 10),
+        "bull_ob": bull_ob,
+        "bear_ob": bear_ob,
+        "in_bull_ob": in_bull_ob,
+        "in_bear_ob": in_bear_ob,
+        "bull_fvg": bull_fvg,
+        "bear_fvg": bear_fvg,
+        "in_bull_fvg": in_bull_fvg,
+        "in_bear_fvg": in_bear_fvg,
+        "liq_sweep": liq_sweep,
+        "text": "聰明錢SMC：" + "｜".join(parts),
     }
 
 

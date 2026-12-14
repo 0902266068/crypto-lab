@@ -758,6 +758,7 @@ def ask_ollama_gate(
 價量分析：{row.get('vol_text') or '無'}
 籌碼分佈(POC/套牢盤)：{row.get('chip_text') or '無'}
 {row.get('tv_text') or 'TradingView指標：無'}
+{row.get('smc_text') or '聰明錢SMC：無'}
 看跌反轉訊號：{row.get('bear_txt') or '無'}
 RSI：{row.get('rsi14')}
 
@@ -1115,6 +1116,7 @@ def review_open_position_ai(
 - 量價分析：{row.get('vol_text') or '無'} ({row.get('vol_bias')})
 - 籌碼分佈(POC/套牢盤)：{row.get('chip_text') or '無'} ({row.get('chip_bias')})
 - {row.get('tv_text') or 'TradingView指標：無'}
+- {row.get('smc_text') or '聰明錢SMC：無'}
 - 反轉訊號：看跌({row.get('bear_txt') or '無'}) / 123多頭({row.get('r123_bull')})
 - RSI14：{row.get('rsi14')}
 

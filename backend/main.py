@@ -548,6 +548,7 @@ def _scan_one(item):
         chip = s.get("chip") or {}
         alpha = s.get("alpha") or {}
         tv_pro = s.get("tv_pro") or {}
+        smc = s.get("smc") or {}
         win60 = df.tail(60)
         lo60 = float(win60["low"].min()) if not win60.empty else 0.0
         hi60 = float(win60["high"].max()) if not win60.empty else 0.0
@@ -589,6 +590,14 @@ def _scan_one(item):
             "tv_vwap_bias": tv_pro.get("vwap_bias", "neutral"),
             "tv_atr_pct": tv_pro.get("atr_pct"),
             "tv_text": tv_pro.get("text", ""),
+            "smc_bias": smc.get("bias", "neutral"),
+            "smc_zone_pct": smc.get("zone_pct"),
+            "smc_in_bull_ob": smc.get("in_bull_ob", False),
+            "smc_in_bear_ob": smc.get("in_bear_ob", False),
+            "smc_in_bull_fvg": smc.get("in_bull_fvg", False),
+            "smc_in_bear_fvg": smc.get("in_bear_fvg", False),
+            "smc_liq_sweep": smc.get("liq_sweep", "none"),
+            "smc_text": smc.get("text", ""),
             "r123_bear": bool(r123.get("bearish")),
             "r123_bull": bool(r123.get("bullish")),
             "range_pct": round(range_pct, 2),
@@ -922,6 +931,38 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
             tp_px = round(price * (1.0 - min_tp_dist), 10)
         elif side == "buy" and (not tp_px or (tp_px - price) / price < min_tp_dist):
             tp_px = round(price * (1.0 + min_tp_dist), 10)
+
+    # Smart Money Concepts (SMC) Institutional Footprint Filter & Confluence
+    smc_sweep = r.get("smc_liq_sweep", "none")
+    smc_zone_pct = r.get("smc_zone_pct")
+    if side == "buy":
+        if smc_sweep == "bearish_sweep":
+            veto = veto or "聰明錢SMC偵測上方流動性獵殺掃損(派發空訊)，禁逆勢做多"
+        elif r.get("smc_in_bear_ob") and smc_zone_pct is not None and smc_zone_pct >= 78:
+            veto = veto or f"位於深溢價區({smc_zone_pct}%)且撞擊機構空頭訂單塊OB，禁追高做多"
+        if smc_sweep == "bullish_sweep":
+            score += 10
+            notes.append("⚡SMC下方掃損吸籌")
+        if r.get("smc_in_bull_ob") or r.get("smc_in_bull_fvg"):
+            score += 8
+            notes.append("機構多頭OB/FVG支撐")
+        if smc_zone_pct is not None and smc_zone_pct <= 48:
+            score += 4
+            notes.append("SMC折價區")
+    else:  # short
+        if smc_sweep == "bullish_sweep":
+            veto = veto or "聰明錢SMC偵測下方流動性獵殺掃損(吸籌多訊)，禁地板追空"
+        elif r.get("smc_in_bull_ob") and smc_zone_pct is not None and smc_zone_pct <= 22:
+            veto = veto or f"位於深折價區({smc_zone_pct}%)且撞擊機構多頭訂單塊OB，禁地板追空"
+        if smc_sweep == "bearish_sweep":
+            score += 10
+            notes.append("⚡SMC上方掃損派發")
+        if r.get("smc_in_bear_ob") or r.get("smc_in_bear_fvg"):
+            score += 8
+            notes.append("機構空頭OB/FVG阻力")
+        if smc_zone_pct is not None and smc_zone_pct >= 52:
+            score += 4
+            notes.append("SMC溢價區")
 
     # Natural Risk-Reward Geometry Check (must have R:R >= 1.5!)
     rr = 0.0

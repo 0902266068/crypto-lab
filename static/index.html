@@ -133,8 +133,9 @@
           </div>
           <span class="status-bar" id="status-text">準備就緒</span>
         </div>
-        <div style="display:flex; gap:6px;">
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
           <button class="ghost active" id="fib-btn">斐波那契: 開</button>
+          <button class="ghost active" id="smc-btn" style="border-color:#06b6d4; color:#67e8f9;">🧠 聰明錢SMC: 開</button>
           <button class="ghost active" id="mode-lw">量化 K 線 + 回測標記</button>
           <button class="ghost" id="mode-tv">TradingView 原生工具</button>
         </div>
@@ -441,6 +442,27 @@
     let fibLines = [];
     let showFib = true;
     let lastFibData = null;
+    let smcLines = [];
+    let showSmc = true;
+    let lastSmcData = null;
+
+    function drawSmcLines(smc) {
+      smcLines.forEach(l => candleSeries.removePriceLine(l));
+      smcLines = [];
+      lastSmcData = smc;
+      if (!showSmc || !smc) return;
+      const addL = (px, color, title, style) => {
+        if (!px) return;
+        smcLines.push(candleSeries.createPriceLine({
+          price: Number(px), color, lineWidth: 2, lineStyle: style, axisLabelVisible: true, title
+        }));
+      };
+      if (smc.bear_ob) addL((smc.bear_ob[0] + smc.bear_ob[1]) / 2, "#f43f5e", "SMC空頭OB", LightweightCharts.LineStyle.Solid);
+      if (smc.bull_ob) addL((smc.bull_ob[0] + smc.bull_ob[1]) / 2, "#10b981", "SMC多頭OB", LightweightCharts.LineStyle.Solid);
+      if (smc.bear_fvg) addL((smc.bear_fvg[0] + smc.bear_fvg[1]) / 2, "#fb7185", "空頭FVG", LightweightCharts.LineStyle.Dotted);
+      if (smc.bull_fvg) addL((smc.bull_fvg[0] + smc.bull_fvg[1]) / 2, "#34d399", "多頭FVG", LightweightCharts.LineStyle.Dotted);
+      if (smc.equilibrium) addL(smc.equilibrium, "#06b6d4", "SMC 50%均衡", LightweightCharts.LineStyle.LargeDashed);
+    }
 
     function drawFibLines(fib) {
       fibLines.forEach(l => candleSeries.removePriceLine(l));
@@ -555,6 +577,7 @@
 
         document.getElementById("signal-list").innerHTML = s.signals.map(x => `<li>${x}</li>`).join("");
         drawFibLines(s.fibonacci);
+        drawSmcLines(s.smc);
 
         if (document.getElementById("tv-widget").style.display === "block") {
           renderTradingViewWidget(currentTvSymbol);
@@ -778,6 +801,12 @@
       e.target.textContent = showFib ? "斐波那契: 開" : "斐波那契: 關";
       e.target.classList.toggle("active", showFib);
       drawFibLines(lastFibData);
+    });
+    document.getElementById("smc-btn").addEventListener("click", (e) => {
+      showSmc = !showSmc;
+      e.target.textContent = showSmc ? "🧠 聰明錢SMC: 開" : "🧠 聰明錢SMC: 關";
+      e.target.classList.toggle("active", showSmc);
+      drawSmcLines(lastSmcData);
     });
 
     document.getElementById("mode-lw").addEventListener("click", () => {

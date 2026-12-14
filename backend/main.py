@@ -649,11 +649,14 @@ def _scan_one(item):
         }
 
 
+_SCAN_EXEC_LOCK = threading.Lock()
+
+
 def _run_scan(req: ScanAllRequest, watchlist=None):
     with ThreadPoolExecutor(max_workers=12) as ex:
         rows = list(ex.map(_scan_one, watchlist or SCAN_WATCHLIST))
-    # Fetch outside the lock (slow); only the read-decide-trade step is serialised
-    with TRADE_LOCK:
+    # Serialize scan execution with _SCAN_EXEC_LOCK (NOT TRADE_LOCK!) so /api/paper & /api/auto/status never block on AI calls
+    with _SCAN_EXEC_LOCK:
         return _apply_scan(req, rows)
 
 

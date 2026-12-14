@@ -700,9 +700,19 @@
       pnlEl.className = totalPnl >= 0 ? "up" : "down";
 
       const closed = (st.trades || []).filter(t => t.pnl !== null && t.pnl !== undefined);
-      const wins = closed.filter(t => Number(t.pnl) > 0).length;
+      const wins = closed.filter(t => Number(t.pnl) > 0);
+      const losses = closed.filter(t => Number(t.pnl) <= 0);
       const wrEl = document.getElementById("paper-winrate");
-      wrEl.textContent = closed.length ? `${(wins / closed.length * 100).toFixed(1)}% (${wins}/${closed.length})` : "尚無平倉";
+      if (closed.length) {
+        const wr = (wins.length / closed.length * 100).toFixed(1);
+        const grossW = wins.reduce((a, t) => a + Number(t.pnl), 0);
+        const grossL = Math.abs(losses.reduce((a, t) => a + Number(t.pnl), 0));
+        const pf = grossL > 0 ? (grossW / grossL).toFixed(2) : (grossW > 0 ? "∞" : "0.00");
+        const exp = ((grossW - grossL) / closed.length).toFixed(2);
+        wrEl.textContent = `${wr}% (${wins.length}/${closed.length})｜PF ${pf}｜期望值 ${Number(exp) >= 0 ? "+" : ""}${exp}`;
+      } else {
+        wrEl.textContent = "尚無平倉";
+      }
     }
 
     function renderPaper(st) {

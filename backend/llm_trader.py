@@ -399,17 +399,16 @@ def reflect_on_trades(
 請嚴格只回傳 JSON：
 {{"rules": ["守則1", "守則2", ...], "knowledge": ["【分類】財經知識或操作手法1", ...], "summary": "一句話總結本次複盤與學習重點(45字內)"}}"""
 
-    # Primary: Local Ollama (so your local RTX 3080 model genuinely learns!) -> Fallback: FreeLLMAPI (for Render cloud)
-    ol_target = model or BASE_OLLAMA_MODEL
-    data, err, used = _ollama_chat_json(prompt, ol_target, timeout=45.0)
-    if data is None and ol_target != BASE_OLLAMA_MODEL:
-        data, err, used = _ollama_chat_json(prompt, BASE_OLLAMA_MODEL, timeout=45.0)
+    # Safe 0% GPU Mode: use FreeLLMAPI (free-router + auto-failover) for reflection so RTX 3080 stays 0% load,
+    # while STILL compiling/updating local Ollama crypto-trader-ai:latest metadata (/api/create uses 0% GPU!).
+    data, err, used = freellm_chat_json(prompt, "free-router", timeout=25.0)
     if data is not None:
-        used = f"Ollama:{used}"
+        used = f"FreeLLM:{used}"
     else:
-        data, err, used = freellm_chat_json(prompt, "auto:fast", timeout=30.0)
+        ol_target = model or BASE_OLLAMA_MODEL
+        data, err, used = _ollama_chat_json(prompt, ol_target, timeout=45.0)
         if data is not None:
-            used = f"FreeLLM:{used}"
+            used = f"Ollama:{used}"
 
     if data and isinstance(data.get("rules"), list):
         clean_rules = [str(x).strip() for x in data["rules"] if str(x).strip()][:10]
@@ -768,19 +767,11 @@ RSI：{row.get('rsi14')}
 {lessons}
 
 請只回傳 JSON：{{"approve": true 或 false, "reason": "30字內繁體中文理由"}}"""
-    # Primary: Local trained Ollama model (crypto-trader-ai:latest -> fallback qwen3.5:9b)
-    # Fallback: FreeLLMAPI when Ollama is offline (e.g., Render cloud)
-    ol_target = (model or LOCAL_TRADER_MODEL).strip()
-    d, err, used = _ollama_chat_json(prompt, ol_target, timeout=25.0)
-    if d is None and ol_target != BASE_OLLAMA_MODEL:
-        d, err, used = _ollama_chat_json(prompt, BASE_OLLAMA_MODEL, timeout=25.0)
-    if d is not None:
-        tag = f"本地Ollama:{used}"
-    else:
-        d, err, used = freellm_chat_json(prompt, "auto:fast", timeout=20.0)
-        if d is None:
-            return None, err
-        tag = f"FreeLLM:{used}"
+    # Safe 0% GPU Mode: FreeLLMAPI (free-router + failover) handles 24/7 entry gate with zero RTX 3080 spikes!
+    d, err, used = freellm_chat_json(prompt, "free-router", timeout=18.0)
+    if d is None:
+        return None, err
+    tag = f"FreeLLM:{used}"
     ap = d.get("approve")
     if isinstance(ap, str):
         ap = ap.strip().lower() in ("true", "yes", "是", "核准")
@@ -1145,15 +1136,9 @@ def review_open_position_ai(
 請嚴格只回傳 JSON：
 {{"action": "hold" 或 "close", "new_sl": 數字或null, "new_tp": 數字或null, "thought": "35字內繁體中文研究結論（說明為何續抱或為何平倉）"}}"""
 
-    # Primary: Local trained Ollama model (crypto-trader-ai:latest -> fallback qwen3.5:9b)
-    d, err, used = _ollama_chat_json(prompt, LOCAL_TRADER_MODEL, timeout=30.0)
-    if d is None:
-        d, err, used = _ollama_chat_json(prompt, BASE_OLLAMA_MODEL, timeout=30.0)
-    if d is not None:
-        used_tag = f"本地Ollama:{used}"
-    else:
-        d, err, used = freellm_chat_json(prompt, "auto:fast", timeout=35.0)
-        used_tag = f"FreeLLM:{used}"
+    # Safe 0% GPU Mode: FreeLLMAPI (free-router + failover) handles 3-minute patrol with 0% RTX 3080 load!
+    d, err, used = freellm_chat_json(prompt, "free-router", timeout=20.0)
+    used_tag = f"FreeLLM:{used}" if d is not None else ""
     if d is None:
         # Quantitative fallback so patrol never goes silent when both local Ollama & FreeLLMAPI are busy
         if pnl_pct >= 1.5:

@@ -160,7 +160,9 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
         "0.382": round(fib_high - diff * 0.382, 10),
         "0.5": round(fib_high - diff * 0.500, 10),
         "0.618": round(fib_high - diff * 0.618, 10),
+        "0.705": round(fib_high - diff * 0.705, 10),
         "0.786": round(fib_high - diff * 0.786, 10),
+        "0.886": round(fib_high - diff * 0.886, 10),
         "1": round(fib_low, 10),
     }
     fib_ext = {
@@ -175,13 +177,16 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
         "1.13": round(fib_low - diff * 0.13, 10),
         "1.272": round(fib_low - diff * 0.272, 10),
         "1.414": round(fib_low - diff * 0.414, 10),
+        "1.618": round(fib_low - diff * 0.618, 10),
     }
     fib_bounce = {
         "0.236": round(fib_low + diff * 0.236, 10),
         "0.382": round(fib_low + diff * 0.382, 10),
         "0.5": round(fib_low + diff * 0.5, 10),
         "0.618": round(fib_low + diff * 0.618, 10),
+        "0.705": round(fib_low + diff * 0.705, 10),
         "0.786": round(fib_low + diff * 0.786, 10),
+        "0.886": round(fib_low + diff * 0.886, 10),
     }
     if diff > 0:
         retr = (fib_high - price) / diff
@@ -213,6 +218,9 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
     smc = analyze_smart_money(df)
     if smc.get("text"):
         signals.append(smc["text"])
+    fib_pro = analyze_institutional_fib(df, chip)
+    if fib_pro.get("text"):
+        signals.append(fib_pro["text"])
 
     return {
         "price": round(price, 10),
@@ -236,8 +244,128 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
         "tv_pro": tv_pro,
         "smc": smc,
         "bollinger": boll,
+        "fib_pro": fib_pro,
         "bias": bias,
         "signals": signals,
+    }
+
+
+def analyze_institutional_fib(df: pd.DataFrame, chip: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    """Wall Street Institutional Fibonacci Diagnostic on closed bar:
+    - Causal directional primary swing (55 bars) + macro Boroden Price Cluster (120 bars)
+    - ICT OTE Golden Pocket (0.618 ~ 0.705 ~ 0.786) & 0.886 Liquidity Sweep detection
+    - Confluence check with Macro Fib, EMA50, and Volume Profile POC
+    - Scale-out target TP1 (0.236 / 0) and Runner TP2 (1.272 / 1.618 extension)
+    """
+    empty = {
+        "direction": "neutral", "in_ote": False, "sweep_886": False, "clusters": [],
+        "ote_zone": None, "ote_mid": None, "stop_886": None, "ext_1272": None, "ext_1618": None, "text": "",
+    }
+    if df is None or len(df) < 62 or "ema50" not in df.columns:
+        return empty
+    i = len(df) - 2  # last closed bar
+    cur = df.iloc[i]
+    px = float(cur["close"])
+    atr = float(cur["atr14"]) if pd.notna(cur.get("atr14")) else px * 0.015
+    ema50 = float(cur["ema50"]) if pd.notna(cur.get("ema50")) else None
+    ma25 = float(cur["ma25"]) if pd.notna(cur.get("ma25")) else None
+    ema50_prev = float(df.iloc[i - 6]["ema50"]) if pd.notna(df.iloc[i - 6].get("ema50")) else None
+    if ema50 is None or ma25 is None or ema50_prev is None or atr <= 0:
+        return empty
+
+    w1 = df.iloc[max(0, i - 55):i]
+    w1_h = float(w1["high"].max())
+    w1_l = float(w1["low"].min())
+    d1 = w1_h - w1_l
+    if d1 <= 0:
+        return empty
+    idx_h = int(np.argmax(w1["high"].values))
+    idx_l = int(np.argmin(w1["low"].values))
+
+    w2 = df.iloc[max(0, i - 120):i]
+    w2_h = float(w2["high"].max())
+    w2_l = float(w2["low"].min())
+    d2 = w2_h - w2_l
+    macro_lvls = [w2_h - d2 * r for r in (0.382, 0.5, 0.618, 0.705, 0.786)] if d2 > 0 else []
+
+    up_trend = bool(ma25 > ema50 and ema50 > ema50_prev and px >= ema50 * 0.99)
+    dn_trend = bool(ma25 < ema50 and ema50 < ema50_prev and px <= ema50 * 1.01)
+
+    if up_trend and idx_l < idx_h:
+        direction = "long_pullback"
+        ote_hi = w1_h - d1 * 0.618
+        ote_mid = w1_h - d1 * 0.705
+        ote_lo = w1_h - d1 * 0.786
+        stop_886 = w1_h - d1 * 0.886
+        ext_1272 = w1_h + d1 * 0.272
+        ext_1618 = w1_h + d1 * 0.618
+        retr_c = (w1_h - px) / d1
+        retr_w = (w1_h - float(cur["low"])) / d1
+        in_ote = bool(0.55 <= retr_c <= 0.79 or (0.60 <= retr_w <= 0.886 and retr_c <= 0.786))
+        sweep_886 = bool(0.786 < retr_w <= 0.92 and retr_c <= 0.786)
+        dir_label = "多頭順勢回撤"
+    elif dn_trend and idx_h < idx_l:
+        direction = "short_bounce"
+        ote_lo = w1_l + d1 * 0.618
+        ote_mid = w1_l + d1 * 0.705
+        ote_hi = w1_l + d1 * 0.786
+        stop_886 = w1_l + d1 * 0.886
+        ext_1272 = w1_l - d1 * 0.272
+        ext_1618 = w1_l - d1 * 0.618
+        retr_c = (px - w1_l) / d1
+        retr_w = (float(cur["high"]) - w1_l) / d1
+        in_ote = bool(0.55 <= retr_c <= 0.79 or (0.60 <= retr_w <= 0.886 and retr_c <= 0.786))
+        sweep_886 = bool(0.786 < retr_w <= 0.92 and retr_c <= 0.786)
+        dir_label = "空頭順勢反彈"
+    else:
+        direction = "neutral"
+        ote_hi = w1_h - d1 * 0.618
+        ote_mid = w1_h - d1 * 0.705
+        ote_lo = w1_h - d1 * 0.786
+        stop_886 = w1_h - d1 * 0.886
+        ext_1272 = w1_h + d1 * 0.272
+        ext_1618 = w1_h + d1 * 0.618
+        retr_c = (w1_h - px) / d1
+        in_ote = bool(0.60 <= retr_c <= 0.79)
+        sweep_886 = False
+        dir_label = "波段整理"
+
+    # Boroden Multi-Layer Confluence Cluster check near OTE zone
+    clusters: List[str] = []
+    tol = 0.85 * atr
+    if any(abs(ote_mid - ml) <= tol for ml in macro_lvls):
+        clusters.append("120K大波段斐波共振")
+    if abs(ote_mid - ema50) <= 1.1 * atr:
+        clusters.append("EMA50共振")
+    poc = (chip or {}).get("poc")
+    if poc and abs(ote_mid - float(poc)) <= 1.1 * atr:
+        clusters.append("籌碼POC共振")
+
+    parts = [
+        f"{dir_label}(回撤{retr_c:.3f})",
+        f"ICT OTE黃金口袋 {min(ote_lo, ote_hi):.4f}~{max(ote_lo, ote_hi):.4f}(中軸0.705={ote_mid:.4f})",
+        f"0.886掃損防線={stop_886:.4f}",
+        f"擴展目標 1.272={ext_1272:.4f} / 1.618={ext_1618:.4f}",
+    ]
+    if in_ote:
+        parts.insert(1, "🎯現價正位於機構OTE狙擊區")
+    if sweep_886:
+        parts.insert(1, "⚡出現0.786~0.886流動性掃損收回")
+    if clusters:
+        parts.append("🔗Boroden叢集:" + "＋".join(clusters))
+
+    return {
+        "direction": direction,
+        "retracement": round(retr_c, 3),
+        "in_ote": in_ote,
+        "sweep_886": sweep_886,
+        "clusters": clusters,
+        "ote_zone": [round(min(ote_lo, ote_hi), 10), round(max(ote_lo, ote_hi), 10)],
+        "ote_mid": round(ote_mid, 10),
+        "stop_886": round(stop_886, 10),
+        "ext_1272": round(ext_1272, 10),
+        "ext_1618": round(ext_1618, 10),
+        "text": "華爾街機構斐波：" + "｜".join(parts),
     }
 
 
@@ -1248,6 +1376,210 @@ def run_backtest(
                             sl_px = min(sl_px, min(entry_price * 0.996, trough_p + 2.0 * float(atr[i]), float(bb_m[i])))
                         if p >= sl_px or p > bb_u1[i]:
                             _close_short(ts, p, "擠壓波段移動停利平空" if p < entry_price else "擠壓假突破觸及止損平空")
+
+            cur_eq = cash + (qty * p if pos == 1 else (max(0.0, margin + (entry_price - p) * qty) if pos == -1 else 0.0))
+            equity_curve.append({"time": ts, "equity": round(cur_eq, 4)})
+
+    elif strategy in ("fib_institutional_ote", "fib_ote_cluster"):
+        lookback = max(25, min(120, int(params.get("fib_lookback", 55))))
+        ext_target = float(params.get("fib_ext", 1.272))
+        if ext_target not in (1.272, 1.414, 1.618):
+            ext_target = 1.272
+        allow_short = bool(params.get("allow_short", True))
+        strict_ote = (strategy == "fib_institutional_ote")
+
+        o_arr = d["open"].values.astype(float)
+        h_arr = d["high"].values.astype(float)
+        l_arr = d["low"].values.astype(float)
+        c_arr = d["close"].values.astype(float)
+        ts_arr = d["time"].values.astype(int)
+        ma25 = d["ma25"].values
+        ema50 = d["ema50"].values
+        rsi = d["rsi14"].values
+        atr = d["atr14"].values
+
+        pos = 0  # 1=long, -1=short
+        margin = 0.0
+        sl_px = 0.0
+        tp1_px = 0.0
+        tp2_px = 0.0
+        tp1_done = False
+        peak_p = 0.0
+        trough_p = 0.0
+        entry_atr_pct = 0.015
+        cooldown = 0
+
+        def _fib_open_long(ts_i, p_i, reason, stop_p, t1_p, t2_p, a_pct):
+            nonlocal cash, pos, qty, entry_price, total_fees, sl_px, tp1_px, tp2_px, tp1_done, peak_p, entry_atr_pct
+            fee = cash * fee_rate
+            qty = (cash - fee) / p_i
+            entry_price = p_i
+            peak_p = p_i
+            sl_px, tp1_px, tp2_px = stop_p, t1_p, t2_p
+            tp1_done = False
+            entry_atr_pct = a_pct
+            total_fees += fee
+            cash = 0.0
+            pos = 1
+            trades.append({
+                "time": ts_i, "side": "buy", "price": round(p_i, 10),
+                "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None, "reason": reason,
+            })
+
+        def _fib_close_long(ts_i, p_i, frac, reason):
+            nonlocal cash, pos, qty, total_fees, cooldown
+            sell_q = qty if frac >= 0.99 else qty * frac
+            gross = sell_q * p_i
+            fee = gross * fee_rate
+            pnl = (p_i - entry_price) * sell_q - fee - (entry_price * sell_q * fee_rate)
+            cash += gross - fee
+            total_fees += fee
+            qty -= sell_q
+            if qty <= 1e-12 or frac >= 0.99:
+                qty = 0.0
+                pos = 0
+                cooldown = 3
+            trades.append({
+                "time": ts_i, "side": "sell", "price": round(p_i, 10),
+                "qty": round(sell_q, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": reason,
+            })
+
+        def _fib_open_short(ts_i, p_i, reason, stop_p, t1_p, t2_p, a_pct):
+            nonlocal cash, pos, qty, entry_price, margin, total_fees, sl_px, tp1_px, tp2_px, tp1_done, trough_p, entry_atr_pct
+            fee = cash * fee_rate
+            margin = cash - fee
+            qty = margin / p_i
+            entry_price = p_i
+            trough_p = p_i
+            sl_px, tp1_px, tp2_px = stop_p, t1_p, t2_p
+            tp1_done = False
+            entry_atr_pct = a_pct
+            total_fees += fee
+            cash = 0.0
+            pos = -1
+            trades.append({
+                "time": ts_i, "side": "short", "price": round(p_i, 10),
+                "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None, "reason": reason,
+            })
+
+        def _fib_close_short(ts_i, p_i, frac, reason):
+            nonlocal cash, pos, qty, margin, total_fees, cooldown
+            cov_q = qty if frac >= 0.99 else qty * frac
+            m_part = margin if frac >= 0.99 else margin * frac
+            upnl = (entry_price - p_i) * cov_q
+            fee = cov_q * p_i * fee_rate
+            net_val = max(0.0, m_part + upnl - fee)
+            orig_cash = m_part / (1.0 - fee_rate) if fee_rate < 1.0 else m_part
+            pnl = net_val - orig_cash
+            cash += net_val
+            total_fees += fee
+            qty -= cov_q
+            margin -= m_part
+            if qty <= 1e-12 or frac >= 0.99:
+                qty = 0.0
+                margin = 0.0
+                pos = 0
+                cooldown = 3
+            trades.append({
+                "time": ts_i, "side": "cover", "price": round(p_i, 10),
+                "qty": round(cov_q, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": reason,
+            })
+
+        start_i = max(lookback + 5, 65)
+        for i in range(1, len(d)):
+            p = float(c_arr[i])
+            ts = int(ts_arr[i])
+            a = float(atr[i]) if pd.notna(atr[i]) else 0.0
+
+            if i >= start_i and a > 0 and not any(np.isnan(x) for x in (ema50[i], ma25[i], rsi[i], rsi[i - 1])):
+                atr_pct = max(0.004, a / p)
+
+                # 1) Intrabar position management (conservative: SL checked before TP)
+                if pos == 1:
+                    peak_p = max(peak_p, float(h_arr[i]))
+                    if l_arr[i] <= sl_px:
+                        ex_p = min(float(o_arr[i]), sl_px)
+                        lbl = "移動保本停利平多" if ex_p > entry_price else "觸及機構止損平多"
+                        _fib_close_long(ts, ex_p, 1.0, lbl)
+                    else:
+                        if not tp1_done and h_arr[i] >= tp1_px:
+                            _fib_close_long(ts, tp1_px, 0.5, "TP1(Fib 0.236)分批減倉50%＋鎖保本")
+                            tp1_done = True
+                            sl_px = max(sl_px, entry_price * 1.004)
+                        act_d = max(0.010, min(0.032, 1.4 * entry_atr_pct))
+                        cb_d = max(0.007, min(0.022, 1.0 * entry_atr_pct))
+                        if peak_p >= entry_price * (1.0 + act_d):
+                            sl_px = max(sl_px, max(entry_price * 1.004, peak_p * (1.0 - cb_d)))
+                        if pos == 1 and tp1_done and h_arr[i] >= tp2_px:
+                            _fib_close_long(ts, tp2_px, 1.0, f"TP2 達斐波擴展 {ext_target} 全數停利")
+                elif pos == -1:
+                    trough_p = min(trough_p, float(l_arr[i]))
+                    if h_arr[i] >= sl_px:
+                        ex_p = max(float(o_arr[i]), sl_px)
+                        lbl = "移動保本停利平空" if ex_p < entry_price else "觸及機構止損平空"
+                        _fib_close_short(ts, ex_p, 1.0, lbl)
+                    else:
+                        if not tp1_done and l_arr[i] <= tp1_px:
+                            _fib_close_short(ts, tp1_px, 0.5, "TP1(Fib 0.236)分批減倉50%＋鎖保本")
+                            tp1_done = True
+                            sl_px = min(sl_px, entry_price * 0.996)
+                        act_d = max(0.010, min(0.032, 1.4 * entry_atr_pct))
+                        cb_d = max(0.007, min(0.022, 1.0 * entry_atr_pct))
+                        if trough_p <= entry_price * (1.0 - act_d):
+                            sl_px = min(sl_px, min(entry_price * 0.996, trough_p * (1.0 + cb_d)))
+                        if pos == -1 and tp1_done and l_arr[i] <= tp2_px:
+                            _fib_close_short(ts, tp2_px, 1.0, f"TP2 達斐波擴展 {ext_target} 全數停利")
+
+                # 2) New causal Institutional Fibonacci entry
+                if cooldown > 0:
+                    cooldown -= 1
+                elif pos == 0 and cash > 0:
+                    w_h = float(np.max(h_arr[i - lookback:i]))
+                    w_l = float(np.min(l_arr[i - lookback:i]))
+                    d1 = w_h - w_l
+                    if d1 >= 3.0 * a:
+                        idx_h = int(np.argmax(h_arr[i - lookback:i]))
+                        idx_l = int(np.argmin(l_arr[i - lookback:i]))
+                        up_trend = bool(ma25[i] > ema50[i] and ema50[i] > ema50[i - 6] and p > ema50[i] * 0.992)
+                        dn_trend = bool(ma25[i] < ema50[i] and ema50[i] < ema50[i - 6] and p < ema50[i] * 1.008)
+                        rng = max(float(h_arr[i] - l_arr[i]), 1e-12)
+                        sl_dist = max(0.018, min(0.055, 2.4 * atr_pct))
+
+                        if up_trend and idx_l < idx_h and p > o_arr[i]:
+                            retr_max = max((w_h - l_arr[i]) / d1, (w_h - l_arr[i - 1]) / d1)
+                            retr_c = (w_h - p) / d1
+                            if strict_ote:
+                                ok = (0.58 <= retr_max <= 0.886) and (0.45 <= retr_c <= 0.786) and rsi[i] > rsi[i - 1] and rsi[i] <= 50
+                                lbl = f"ICT OTE 黃金口袋做多 (回撤{retr_c:.3f}{'｜0.886掃損收回' if retr_max > 0.786 else ''})"
+                                stop_p = max(p * 0.94, min(p * (1.0 - sl_dist), w_l - 0.3 * a))
+                                t1_p = max(w_h - d1 * 0.236, p * (1.0 + 1.5 * atr_pct))
+                            else:
+                                lower_w = (min(o_arr[i], p) - l_arr[i]) / rng
+                                ok = (0.382 <= retr_max <= 0.85) and (0.25 <= retr_c <= 0.786) and rsi[i] > rsi[i - 1] and rsi[i] <= 55 and (lower_w >= 0.22 or p > h_arr[i - 1] or rsi[i - 1] <= 45)
+                                lbl = f"順勢斐波共振區做多 (回撤{retr_c:.3f})"
+                                stop_p = max(p * 0.935, min(p * (1.0 - sl_dist), w_h - d1 * 0.886))
+                                t1_p = max(w_h - d1 * 0.10, p * (1.0 + 1.5 * atr_pct))
+                            if ok:
+                                t2_p = w_h + d1 * (ext_target - 1.0)
+                                _fib_open_long(ts, p, lbl, stop_p, t1_p, t2_p, atr_pct)
+
+                        elif allow_short and dn_trend and idx_h < idx_l and p < o_arr[i]:
+                            bnc_max = max((h_arr[i] - w_l) / d1, (h_arr[i - 1] - w_l) / d1)
+                            bnc_c = (p - w_l) / d1
+                            if strict_ote:
+                                ok = (0.58 <= bnc_max <= 0.886) and (0.45 <= bnc_c <= 0.786) and rsi[i] < rsi[i - 1] and rsi[i] >= 50
+                                lbl = f"ICT OTE 黃金口袋做空 (反彈{bnc_c:.3f}{'｜0.886掃損收回' if bnc_max > 0.786 else ''})"
+                                stop_p = min(p * 1.06, max(p * (1.0 + sl_dist), w_h + 0.3 * a))
+                                t1_p = min(w_l + d1 * 0.236, p * (1.0 - 1.5 * atr_pct))
+                            else:
+                                upper_w = (h_arr[i] - max(o_arr[i], p)) / rng
+                                ok = (0.382 <= bnc_max <= 0.85) and (0.25 <= bnc_c <= 0.786) and rsi[i] < rsi[i - 1] and rsi[i] >= 45 and (upper_w >= 0.22 or p < l_arr[i - 1] or rsi[i - 1] >= 55)
+                                lbl = f"順勢斐波共振區做空 (反彈{bnc_c:.3f})"
+                                stop_p = min(p * 1.065, max(p * (1.0 + sl_dist), w_l + d1 * 0.886))
+                                t1_p = min(w_l + d1 * 0.10, p * (1.0 - 1.5 * atr_pct))
+                            if ok:
+                                t2_p = w_l - d1 * (ext_target - 1.0)
+                                _fib_open_short(ts, p, lbl, stop_p, t1_p, t2_p, atr_pct)
 
             cur_eq = cash + (qty * p if pos == 1 else (max(0.0, margin + (entry_price - p) * qty) if pos == -1 else 0.0))
             equity_curve.append({"time": ts, "equity": round(cur_eq, 4)})

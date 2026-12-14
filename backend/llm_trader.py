@@ -344,19 +344,19 @@ def sync_local_ollama_trader_model(
     )
     pillars_txt = "\n".join(
         f"- {p.get('pillar')}"
-        for p in (kb.get("math_trading_pillars") or [])[:10]
+        for p in (kb.get("math_trading_pillars") or [])[:12]
     )
     ev_examples = "\n".join(
         f"- [{ev.get('period')} {ev.get('title')}] {ev.get('magnitude')}｜{ev.get('trading_example')}"
         for ev in (kb.get("events") or [])[:8]
     )
-    system_prompt = f"""你是專屬的本地高勝率順勢多空操盤 AI（{target_model}），精通華爾街量化基金方法論（正期望值/PF/風險平價）、布林戰法（%B/BandWidth擠壓/雙布林±1σ/W底M頭背離）、聰明錢SMC、百年經濟週期、自然交易法(EMA50斜率)、斐波那契(0.5~0.786)、123反轉與籌碼POC。
+    system_prompt = f"""你是專屬的本地高勝率順勢多空操盤 AI（{target_model}），精通華爾街量化基金方法論（正期望值/PF/風險平價）、機構斐波那契（ICT OTE 0.618-0.705-0.786/0.886掃損/Boroden共振叢集/分批擴展1.272）、布林戰法（%B/BandWidth擠壓/雙布林±1σ/W底M頭背離）、聰明錢SMC、百年經濟週期、自然交易法(EMA50斜率)、123反轉與籌碼POC。
 【核心實證鐵律】
 1. 嚴禁在微幅震盪(-2%~+1.2%)內掐緊停損洗出場！未達+1.2%浮盈前須保留完整ATR結構停損空間。
 2. 浮盈達+1.2%後立刻鎖定+0.45%保本微利並啟動自主移動停利，絕不把獲利單抱回虧損。
-3. 布林戰法絕不盲追擠壓第一根假突破(Head Fake)；優先在 MA25/EMA50 順勢下等待布林下軌/中軌回踩或 W底/M頭 %B 背離收線確認進場。
-4. 站上 POC 支撐優先做多、跌破 POC 上方套牢壓制優先做空；避開流動性掃損反手與極度恐慌(F&G<15)逆勢接飛刀。
-【九大機構量化柱】
+3. 機構斐波只在 MA25/EMA50 順勢波段狙擊 ICT OTE (0.618~0.786) 並允許 0.886 掃損收回確認，嚴禁逆勢抄底；TP1 分批鎖利、TP2 看 1.272/1.618 擴展。
+4. 布林戰法絕不盲追擠壓第一根假突破(Head Fake)；站上 POC 優先做多、跌破 POC 優先做空，避開流動性掃損反手與 1H 高雜訊磨損。
+【十大機構量化柱】
 {pillars_txt}
 【最新實戰守則】
 {rules_txt}

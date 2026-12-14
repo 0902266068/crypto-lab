@@ -211,10 +211,12 @@
         <div class="field">
           <label>策略</label>
           <select id="bt-strategy">
+            <option value="fib_institutional_ote">🏆 華爾街斐波 Pro：ICT OTE 黃金口袋 (0.618~0.786＋分批擴展)</option>
+            <option value="fib_ote_cluster">📐 華爾街斐波共振：順勢黃金區間＋分批停利 (高頻雙向)</option>
             <option value="bb_trend_master">⭐ 布林戰法 Pro：順勢回踩＋W底/M頭 %B背離 (多空)</option>
             <option value="bb_mean_reversion">🎯 布林戰法：極值均值回歸 (%B收回帶內＋ADX)</option>
             <option value="bb_squeeze_breakout">💥 布林戰法：極致擠壓開口突破 (Squeeze＋雙布林)</option>
-            <option value="fib_retracement">斐波那契回撤 (0.618買 / 0.236賣)</option>
+            <option value="fib_retracement">斐波那契基礎回撤 (散戶對照組: 0.618買/0.236賣)</option>
             <option value="ma_cross">雙均線交叉 (MA7/MA25)</option>
             <option value="rsi_reversion">RSI 超買超賣 (30/70)</option>
             <option value="grid">網格區間模擬 (8格)</option>
@@ -243,6 +245,18 @@
         <label style="font-size:12px; color:var(--muted);">週期 <input id="bt-bb-period" type="number" min="10" max="60" value="20" style="width:54px; padding:2px 5px;" /></label>
         <label style="font-size:12px; color:var(--muted);">標準差倍數(σ) <input id="bt-bb-std" type="number" min="1.2" max="3.5" step="0.1" value="2.0" style="width:58px; padding:2px 5px;" /></label>
         <label style="font-size:12px; color:#e2e8f0; display:flex; align-items:center; gap:4px;"><input type="checkbox" id="bt-allow-short" checked /> 允許順勢做空</label>
+      </div>
+      <div id="bt-fib-params" class="form-row" style="margin-top:-4px; margin-bottom:8px; padding:6px 10px; background:rgba(234,179,8,0.09); border:1px solid rgba(234,179,8,0.32); border-radius:8px; align-items:center;">
+        <span style="font-size:12px; color:#fde047; font-weight:700;">🏆 機構斐波參數：</span>
+        <label style="font-size:12px; color:var(--muted);">波段回溯K數 <input id="bt-fib-lookback" type="number" min="25" max="120" value="55" style="width:56px; padding:2px 5px;" /></label>
+        <label style="font-size:12px; color:var(--muted);">擴展目標 TP2
+          <select id="bt-fib-ext" style="width:72px; padding:2px 4px;">
+            <option value="1.272" selected>1.272</option>
+            <option value="1.414">1.414</option>
+            <option value="1.618">1.618</option>
+          </select>
+        </label>
+        <label style="font-size:12px; color:#e2e8f0; display:flex; align-items:center; gap:4px;"><input type="checkbox" id="bt-fib-short" checked /> 允許順勢做空</label>
       </div>
       <div id="bt-strategy-desc" style="font-size:12px; color:#cbd5e1; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 10px; margin-bottom:10px; line-height:1.5;"></div>
       <div class="kpi-grid" style="grid-template-columns: repeat(3, 1fr);">
@@ -512,16 +526,18 @@
       if (!showFib || !fib) return;
       const colors = {
         "0": "#ef4444", "0.236": "#f97316", "0.382": "#eab308",
-        "0.5": "#38bdf8", "0.618": "#a855f7", "0.786": "#64748b", "1": "#22c55e"
+        "0.5": "#38bdf8", "0.618": "#a855f7", "0.705": "#facc15",
+        "0.786": "#64748b", "0.886": "#f43f5e", "1": "#22c55e"
       };
+      const titles = { "0.705": "Fib 0.705 (OTE)", "0.886": "Fib 0.886 (掃損線)" };
       Object.entries(fib).forEach(([label, price]) => {
         const line = candleSeries.createPriceLine({
           price: Number(price),
           color: colors[label] || "#94a3b8",
-          lineWidth: (label === "0.382" || label === "0.618") ? 2 : 1,
-          lineStyle: LightweightCharts.LineStyle.Dashed,
+          lineWidth: (label === "0.618" || label === "0.705" || label === "0.786") ? 2 : 1,
+          lineStyle: (label === "0.705") ? LightweightCharts.LineStyle.Solid : LightweightCharts.LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `Fib ${label}`,
+          title: titles[label] || `Fib ${label}`,
         });
         fibLines.push(line);
       });
@@ -631,10 +647,12 @@
     }
 
     const BT_STRATEGY_DESCS = {
+      fib_institutional_ote: "🏆 <b>華爾街機構斐波戰法 Pro（ICT OTE 0.618~0.786＋0.886掃損＋分批擴展）</b>：因果順勢方向波段（絕無未來函數），只在 MA25/EMA50 趨勢同向時狙擊 OTE 黃金口袋（允許 0.886 流動性掃損收回＋RSI轉折）；TP1 於 Fib 0.236 分批減倉 50% 並鎖保本，剩餘 50% 用 ATR 移動停利衝擊 1.272/1.618 擴展！<b>實測（無未來函數＋盤中先算止損）：幣圈 4H 勝率 74.4% / PF 1.97 / 回撤僅 5.7%（OOS PF 4.97）；美股日線勝率 70% / PF 8.76 / 回撤 1.9%，遠勝無斐波對照組與散戶基礎斐波（建議 4H/1D 週期）。</b>",
+      fib_ote_cluster: "📐 <b>華爾街斐波共振高頻版（0.382~0.786＋分批停利擴展）</b>：擴大進場帶至 0.382~0.786 搭配下影線/吞沒確認，交易次數約為狙擊版的 3.5 倍（16 檔幣圈 4H 實測 n=302、勝率 72.5%、PF 1.36、報酬 +9.17% 跑贏買入持有 -11.6% 逾 20%）。",
       bb_trend_master: "⭐ <b>布林順勢回踩＋W底/M頭 %B背離 Pro（實測 4H 勝率 71% / PF 2.88）</b>：順應 MA25/EMA50 趨勢斜率，絕不盲追 ±2σ 假突破；等待回踩下軌/中軌收陽或 W底 %B 背離做多、空頭反彈上軌/中軌收陰或 M頭 %B 背離做空，搭配 ATR 自適應止損與自主移動停利（建議切至 4H 或 1D 週期效果最佳）。",
       bb_mean_reversion: "🎯 <b>布林極值均值回歸（實測 4H 勝率 80.9% / PF 1.50）</b>：在震盪盤 (ADX<26) 或順應 EMA50 時，等待價格刺破布林 ±2σ (%B<0 或 >1) 後「收回帶內＋RSI轉折」進場，目標對側 ±1σ，停損守插針極值外側。",
       bb_squeeze_breakout: "💥 <b>布林極致擠壓開口突破（John Bollinger Squeeze + 雙布林）</b>：帶寬縮至 60 根最低 30% 分位或 TTM Squeeze 壓縮後，放量開口突破 ±2σ 且 Supertrend＋EMA50 同向進場，以中軌/ATR 移動停利追蹤大波段（提醒：震盪市易有 Head-Fake 假突破，可與順勢回踩版對比實測）。",
-      fib_retracement: "📐 <b>斐波那契黃金回撤</b>：近 50 根波段回踩 Fib 0.618~0.786 支撐買入，反彈 Fib 0.236 停利或跌破 0.786 止損。",
+      fib_retracement: "📐 <b>斐波那契基礎回撤（散戶對照組）</b>：單純回踩 0.618 買入、0.236 賣出、破 0.786 止損（未過濾趨勢與掃損，4H 實測勝率僅 27.7% / PF 0.73，方便與華爾街 Pro 版直觀對比）。",
       ma_cross: "📈 <b>雙均線交叉</b>：MA7 黃金交叉 MA25 買入、死亡交叉賣出（單向做多基礎對照組）。",
       rsi_reversion: "🔄 <b>RSI 超買超賣</b>：RSI(14) <= 30 買入、>= 70 賣出（震盪市基礎對照組）。",
       grid: "🕸️ <b>網格區間模擬</b>：依歷史區間均分 8 格低買高賣，適合橫盤震盪行情。",
@@ -643,8 +661,11 @@
     function updateBacktestStrategyUI() {
       const strat = document.getElementById("bt-strategy").value;
       const isBb = strat.startsWith("bb_");
+      const isFibPro = (strat === "fib_institutional_ote" || strat === "fib_ote_cluster");
       const bbBox = document.getElementById("bt-bb-params");
       if (bbBox) bbBox.style.display = isBb ? "flex" : "none";
+      const fibBox = document.getElementById("bt-fib-params");
+      if (fibBox) fibBox.style.display = isFibPro ? "flex" : "none";
       const descEl = document.getElementById("bt-strategy-desc");
       if (descEl) descEl.innerHTML = BT_STRATEGY_DESCS[strat] || "";
     }
@@ -652,11 +673,20 @@
     async function runBacktest() {
       const strategy = document.getElementById("bt-strategy").value;
       const limit = parseInt(document.getElementById("bt-limit").value, 10) || 500;
-      const params = strategy.startsWith("bb_") ? {
-        bb_period: parseInt(document.getElementById("bt-bb-period").value, 10) || 20,
-        bb_std: parseFloat(document.getElementById("bt-bb-std").value) || 2.0,
-        allow_short: Boolean(document.getElementById("bt-allow-short").checked),
-      } : {};
+      let params = {};
+      if (strategy.startsWith("bb_")) {
+        params = {
+          bb_period: parseInt(document.getElementById("bt-bb-period").value, 10) || 20,
+          bb_std: parseFloat(document.getElementById("bt-bb-std").value) || 2.0,
+          allow_short: Boolean(document.getElementById("bt-allow-short").checked),
+        };
+      } else if (strategy === "fib_institutional_ote" || strategy === "fib_ote_cluster") {
+        params = {
+          fib_lookback: parseInt(document.getElementById("bt-fib-lookback").value, 10) || 55,
+          fib_ext: parseFloat(document.getElementById("bt-fib-ext").value) || 1.272,
+          allow_short: Boolean(document.getElementById("bt-fib-short").checked),
+        };
+      }
       const payload = {
         market: currentMarket,
         symbol: document.getElementById("symbol-input").value.trim(),

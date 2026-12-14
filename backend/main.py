@@ -16,7 +16,7 @@ from backend.paper_trader import load_state, reset_account, execute_paper_trade,
 from backend.llm_trader import (
     fetch_market_news, ask_freellmapi_decision, evaluate_news_credibility_fallback,
     ask_ollama_gate, load_ai_memory, reflect_on_trades, reflect_and_learn_async,
-    review_open_position_ai, load_history_kb,
+    review_open_position_ai, load_history_kb, get_ai_engine_status,
 )
 
 _AUTO_STOP = threading.Event()
@@ -1810,6 +1810,7 @@ def api_auto_status():
         "ws_last_tick": AUTO_STATUS["ws"]["last_tick"],
         "errors": [e for e in (AUTO_STATUS["crypto"]["error"], AUTO_STATUS["stock"]["error"], AUTO_STATUS["ws"]["error"]) if e],
         "recent_actions": AUTO_STATUS["recent_actions"],
+        "ai_engine": get_ai_engine_status(),
     }
 
 

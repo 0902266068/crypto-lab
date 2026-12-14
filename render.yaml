@@ -13,4 +13,4 @@ services:
       - key: FREELLMAPI_BASE_URL
         sync: false
       - key: FREELLMAPI_MODEL
-        value: auto:fast
+        value: nemotron-3.5-lightning

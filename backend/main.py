@@ -440,6 +440,9 @@ def _build_scan_watchlist():
                 "USDPUSDT", "EURUSDT", "BFUSDUSDT", "USDEUSDT", "USD1USDT", "XUSDUSDT",
                 "AEURUSDT", "EURIUSDT", "DAI", "RLUSD", "UUSDT", "PAXGUSDT", "WBTCUSDT",
                 "BETHUSDT", "WBETHUSDT", "STETHUSDT", "USDSUSDT", "PYUSDUSDT", "GUSDUSDT",
+                "NVDABUSDT", "SOXLBUSDT", "EWYBUSDT", "MSTRBUSDT", "AAPLBUSDT", "TSLABUSDT",
+                "MSFTBUSDT", "AMZNBUSDT", "GOOGLBUSDT", "METABUSDT", "COINBUSDT", "AMDBUSDT",
+                "QQQBUSDT", "SPYBUSDT", "PLTRBUSDT",
             )
             usdt_pairs = []
             for x in r.json():
@@ -1158,8 +1161,12 @@ def _apply_scan(req: ScanAllRequest, rows):
             gate, gate_err = ask_ollama_gate(r, req.ollama_model, state.get("trades", []), proposal_side=action)
             side_cn = "做空" if action == "short" else "做多"
             if gate is None:
-                action = "hold"
-                reason = f"AI審核無回應，安全觀望（{gate_err[:60]}）"
+                # Resilience: if institutional quant confluence is SS-Grade (>=90/100), allow safe quant fallback during cloud AI outage
+                if (r.get("quant_score") or 0) >= 90:
+                    reason += f"｜AI暫時無回應，啟動量化SS級({r.get('quant_score')}分)自動備援核准"
+                else:
+                    action = "hold"
+                    reason = f"AI審核無回應，安全觀望（{gate_err[:60]}）"
             elif not gate["approve"]:
                 action = "hold"
                 reason = f"AI({gate['model']})否決{side_cn}：{gate['reason']}"
@@ -1454,7 +1461,7 @@ def _live_news_loop():
                     f"非小號：{fxh}\n快訊：\n" + "\n".join(heads) +
                     '\n只回傳 JSON：{"sentiment":"偏多或偏空或中性","credibility":80,"summary":"一句話重點"}'
                 )
-                d, _, _ = freellm_chat_json(prompt, "free-router", timeout=15.0)
+                d, _, _ = freellm_chat_json(prompt, "", timeout=15.0)
                 if d:
                     LIVE_NEWS_STATE["ai_sentiment"] = str(d.get("sentiment", "中性"))
                     LIVE_NEWS_STATE["ai_credibility"] = d.get("credibility")

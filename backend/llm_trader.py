@@ -131,31 +131,60 @@ def format_ai_memory() -> str:
     return "\n".join(lines) if lines else "（尚無累積守則，平倉後將自動複盤學習）"
 
 
-def freellm_chat_json(prompt: str, model: str = "", timeout: float = 20.0) -> Tuple[Dict[str, Any] | None, str, str]:
-    """Call FreeLLMAPI expecting JSON with automatic fast model failover (zero local GPU usage)."""
+_FREELM_LAST_OK: Dict[str, str] = {"model": "nemotron-3.5-lightning"}
+_FREELM_PAUSED: Dict[str, float] = {}  # model -> resume_ts (skip 429-paused / timed-out models for 15-30m)
+_FREELM_POOL = (
+    "nemotron-3.5-lightning",
+    "nemotron-3.5-super-vl",
+    "mistral-small-3.2-24b",
+    "gemma-4-31b-heretic",
+    "lfm3-1.7b",
+    "free-router",
+    "gpt-oss-20b",
+    "llama-3.3-70b",
+)
+
+
+def _freellm_candidates(preferred: str = "") -> List[str]:
+    now = time.time()
+    raw = [preferred, _FREELM_LAST_OK.get("model", ""), *_FREELM_POOL]
+    active, cooling = [], []
+    for m_id in raw:
+        m_id = (m_id or "").strip()
+        if not m_id or m_id in ("auto:fast", "auto") or m_id in active or m_id in cooling:
+            continue
+        if _FREELM_PAUSED.get(m_id, 0.0) > now:
+            cooling.append(m_id)
+        else:
+            active.append(m_id)
+    return active + cooling[:2]
+
+
+def freellm_chat_json(prompt: str, model: str = "", timeout: float = 18.0) -> Tuple[Dict[str, Any] | None, str, str]:
+    """Call FreeLLMAPI expecting JSON with smart sticky-winner & 429-cooldown failover (0% local GPU)."""
     env = load_env()
     api_key = env.get("FREELLMAPI_KEY", "").strip()
     if not api_key:
         return None, "未設定 FREELLMAPI_KEY", ""
     base_url = _detect_base_url(env)
-    primary = (model or env.get("FREELLMAPI_MODEL", "free-router")).strip()
-    if primary in ("", "auto:fast"):
-        primary = env.get("FREELLMAPI_MODEL", "free-router").strip() or "free-router"
-    candidates: List[str] = []
-    for m_id in (primary, "free-router", "gpt-oss-20b", "llama-3.3-70b", "auto"):
-        if m_id and m_id not in candidates:
-            candidates.append(m_id)
+    primary = (model or env.get("FREELLMAPI_MODEL", "")).strip()
+    candidates = _freellm_candidates(primary)
     last_err = ""
     per_try_timeout = min(timeout, 12.0)
     with httpx.Client(timeout=per_try_timeout) as client:
-        for use_model in candidates:
+        for use_model in candidates[:5]:
             try:
                 r = client.post(
                     f"{base_url}/v1/chat/completions",
                     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                     json={"model": use_model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
                 )
+                if r.status_code == 429:
+                    _FREELM_PAUSED[use_model] = time.time() + 1800  # skip rate-limited provider for 30 min
+                    last_err = f"FreeLLMAPI({use_model}) HTTP 429 額度冷卻"
+                    continue
                 if r.status_code >= 400:
+                    _FREELM_PAUSED[use_model] = time.time() + 600
                     last_err = f"FreeLLMAPI({use_model}) HTTP {r.status_code}"
                     continue
                 txt = r.json()["choices"][0]["message"]["content"].strip()
@@ -163,11 +192,15 @@ def freellm_chat_json(prompt: str, model: str = "", timeout: float = 20.0) -> Tu
                 if not m:
                     last_err = f"FreeLLMAPI({use_model}) 回應無法解析"
                     continue
-                return json.loads(m.group(0)), "", use_model
+                parsed = json.loads(m.group(0))
+                _FREELM_LAST_OK["model"] = use_model
+                _FREELM_PAUSED.pop(use_model, None)
+                return parsed, "", use_model
             except Exception as e:
-                last_err = f"FreeLLMAPI({use_model}) 連線失敗: {str(e)[:50]}"
+                _FREELM_PAUSED[use_model] = time.time() + 600  # skip timed-out route for 10 min
+                last_err = f"FreeLLMAPI({use_model}) 連線逾時: {str(e)[:45]}"
                 continue
-    return None, last_err or "FreeLLMAPI 所有備援路由皆無回應", candidates[0]
+    return None, last_err or "FreeLLMAPI 所有備援路由皆無回應", (candidates[0] if candidates else "free-router")
 
 
 def _append_training_sample(trades: List[Dict[str, Any]], rules: List[str], knowledge: List[str], summary: str) -> int:
@@ -399,9 +432,9 @@ def reflect_on_trades(
 請嚴格只回傳 JSON：
 {{"rules": ["守則1", "守則2", ...], "knowledge": ["【分類】財經知識或操作手法1", ...], "summary": "一句話總結本次複盤與學習重點(45字內)"}}"""
 
-    # Safe 0% GPU Mode: use FreeLLMAPI (free-router + auto-failover) for reflection so RTX 3080 stays 0% load,
+    # Safe 0% GPU Mode: use FreeLLMAPI smart failover for reflection so RTX 3080 stays 0% load,
     # while STILL compiling/updating local Ollama crypto-trader-ai:latest metadata (/api/create uses 0% GPU!).
-    data, err, used = freellm_chat_json(prompt, "free-router", timeout=25.0)
+    data, err, used = freellm_chat_json(prompt, "", timeout=20.0)
     if data is not None:
         used = f"FreeLLM:{used}"
     else:
@@ -768,8 +801,8 @@ RSI：{row.get('rsi14')}
 {lessons}
 
 請只回傳 JSON：{{"approve": true 或 false, "reason": "30字內繁體中文理由"}}"""
-    # Safe 0% GPU Mode: FreeLLMAPI (free-router + failover) handles 24/7 entry gate with zero RTX 3080 spikes!
-    d, err, used = freellm_chat_json(prompt, "free-router", timeout=18.0)
+    # Safe 0% GPU Mode: FreeLLMAPI smart failover handles 24/7 entry gate in ~1.5s with zero RTX 3080 spikes!
+    d, err, used = freellm_chat_json(prompt, "", timeout=15.0)
     if d is None:
         return None, err
     tag = f"FreeLLM:{used}"
@@ -1138,8 +1171,8 @@ def review_open_position_ai(
 請嚴格只回傳 JSON：
 {{"action": "hold" 或 "close", "new_sl": 數字或null, "new_tp": 數字或null, "thought": "35字內繁體中文研究結論（說明為何續抱或為何平倉）"}}"""
 
-    # Safe 0% GPU Mode: FreeLLMAPI (free-router + failover) handles 3-minute patrol with 0% RTX 3080 load!
-    d, err, used = freellm_chat_json(prompt, "free-router", timeout=20.0)
+    # Safe 0% GPU Mode: FreeLLMAPI smart failover handles 3-minute patrol with 0% RTX 3080 load!
+    d, err, used = freellm_chat_json(prompt, "", timeout=15.0)
     used_tag = f"FreeLLM:{used}" if d is not None else ""
     if d is None:
         # Quantitative fallback so patrol never goes silent when both local Ollama & FreeLLMAPI are busy

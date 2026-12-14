@@ -717,12 +717,13 @@ def _ollama_chat_json(
     env = load_env()
     base = (env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
     use_model = (model or env.get("OLLAMA_MODEL", "") or LOCAL_TRADER_MODEL).strip()
-    opts: Dict[str, Any] = {"temperature": 0.2, "num_ctx": 4096, "num_predict": 220}
+    opts: Dict[str, Any] = {"temperature": 0.2, "num_ctx": 8192, "num_predict": 220}
     if cpu_safe:
         opts["num_gpu"] = 0
         opts["num_thread"] = 16
     else:
         opts["num_gpu"] = 99
+    safe_prompt = prompt if len(prompt) <= 12000 else (prompt[:11800] + "\n...(已截斷過長上下文，請依上述核心數據回傳JSON)")
     try:
         with _OLLAMA_CPU_LOCK:
             with httpx.Client(timeout=timeout) as client:
@@ -735,7 +736,7 @@ def _ollama_chat_json(
                     f"{base}/api/chat",
                     json={
                         "model": use_model,
-                        "messages": [{"role": "user", "content": prompt}],
+                        "messages": [{"role": "user", "content": safe_prompt}],
                         "stream": False,
                         "format": "json",
                         "think": False,

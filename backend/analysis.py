@@ -26,12 +26,18 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     d["macd_signal"] = d["macd"].ewm(span=9, adjust=False).mean()
     d["macd_hist"] = d["macd"] - d["macd_signal"]
 
-    # Bollinger Bands(20, 2)
+    # Bollinger Bands(20, 2) + Double Bollinger (±1σ) + %B + BandWidth
     bb_mid = close.rolling(20).mean()
     bb_std = close.rolling(20).std()
     d["bb_mid"] = bb_mid
     d["bb_upper"] = bb_mid + 2 * bb_std
     d["bb_lower"] = bb_mid - 2 * bb_std
+    d["bb_upper1"] = bb_mid + bb_std
+    d["bb_lower1"] = bb_mid - bb_std
+    bb_span = (d["bb_upper"] - d["bb_lower"]).replace(0, np.nan)
+    d["bb_pct_b"] = (close - d["bb_lower"]) / bb_span
+    d["bb_width"] = bb_span / bb_mid.replace(0, np.nan) * 100.0
+    d["bb_width_pct"] = d["bb_width"].rolling(60, min_periods=20).rank(pct=True) * 100.0
 
     # TradingView Pro Suite: ATR(14), Supertrend(10, 3.0), ADX(14), LazyBear Squeeze Momentum, VWAP(20), EMA(200)
     high, low, vol = d["high"], d["low"], d["volume"]
@@ -135,13 +141,9 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
             signals.append("MACD 處於空頭動能區")
 
     # Bollinger
-    bb_u = last.get("bb_upper")
-    bb_l = last.get("bb_lower")
-    if pd.notna(bb_u) and pd.notna(bb_l):
-        if price >= bb_u:
-            signals.append("價格觸及布林上軌，短線乖離偏大")
-        elif price <= bb_l:
-            signals.append("價格觸及布林下軌，短線可能超跌")
+    boll = analyze_bollinger(df)
+    if boll.get("text"):
+        signals.append(boll["text"])
 
     recent = df.tail(30)
     support = float(recent["low"].min())
@@ -233,8 +235,94 @@ def build_analysis_summary(df: pd.DataFrame) -> Dict[str, Any]:
         "alpha": alpha,
         "tv_pro": tv_pro,
         "smc": smc,
+        "bollinger": boll,
         "bias": bias,
         "signals": signals,
+    }
+
+
+def analyze_bollinger(df: pd.DataFrame) -> Dict[str, Any]:
+    """Institutional John Bollinger diagnostic on closed bar:
+    %B position, BandWidth % & 60-bar percentile (Squeeze detection),
+    Double Bollinger Bands (±1σ / ±2σ) Buy/Neutral/Sell Zone, and W-Bottom / M-Top %B divergence.
+    """
+    empty = {
+        "pct_b": None, "bandwidth_pct": None, "bw_rank_pct": None,
+        "dbb_zone": "中性", "squeeze": False, "pattern": "無", "bias": "neutral", "text": "",
+    }
+    if df is None or len(df) < 30 or "bb_pct_b" not in df.columns:
+        return empty
+    i = len(df) - 2  # last closed bar
+    cur = df.iloc[i]
+    prev = df.iloc[i - 1]
+    px = float(cur["close"])
+    op = float(cur["open"])
+    pct_b = float(cur["bb_pct_b"]) if pd.notna(cur.get("bb_pct_b")) else None
+    bw = float(cur["bb_width"]) if pd.notna(cur.get("bb_width")) else None
+    bw_rank = float(cur["bb_width_pct"]) if pd.notna(cur.get("bb_width_pct")) else None
+    bb_u1 = float(cur["bb_upper1"]) if pd.notna(cur.get("bb_upper1")) else None
+    bb_l1 = float(cur["bb_lower1"]) if pd.notna(cur.get("bb_lower1")) else None
+    bb_u = float(cur["bb_upper"]) if pd.notna(cur.get("bb_upper")) else None
+    bb_l = float(cur["bb_lower"]) if pd.notna(cur.get("bb_lower")) else None
+    rsi = float(cur["rsi14"]) if pd.notna(cur.get("rsi14")) else None
+    rsi_p = float(prev["rsi14"]) if pd.notna(prev.get("rsi14")) else None
+    if pct_b is None or bw is None:
+        return empty
+
+    squeeze = bool((bw_rank is not None and bw_rank <= 25.0) or bool(cur.get("sqz_on")))
+    if bb_u1 and px > bb_u1:
+        dbb_zone = "強多區 (+1σ~+2σ)" if (bb_u and px <= bb_u) else "超買帶外 (>+2σ)"
+        bias = "bullish"
+    elif bb_l1 and px < bb_l1:
+        dbb_zone = "強空區 (-2σ~-1σ)" if (bb_l and px >= bb_l) else "超賣帶外 (<-2σ)"
+        bias = "bearish"
+    else:
+        dbb_zone = "震盪中性區 (-1σ~+1σ)"
+        bias = "neutral"
+
+    # W-Bottom / M-Top %B divergence in prior 14 bars
+    win_pctb = df["bb_pct_b"].iloc[max(0, i - 14):max(0, i - 1)].dropna()
+    pattern = "無"
+    if (
+        px > op and pct_b > 0.12 and (bb_l is not None and float(cur["low"]) > bb_l)
+        and (not win_pctb.empty and float(win_pctb.min()) < 0.0)
+        and (rsi is not None and rsi_p is not None and rsi > rsi_p and rsi <= 48)
+    ):
+        pattern = "W底 %B 多頭背離"
+        bias = "bullish"
+    elif (
+        px < op and pct_b < 0.88 and (bb_u is not None and float(cur["high"]) < bb_u)
+        and (not win_pctb.empty and float(win_pctb.max()) > 1.0)
+        and (rsi is not None and rsi_p is not None and rsi < rsi_p and rsi >= 52)
+    ):
+        pattern = "M頭 %B 空頭背離"
+        bias = "bearish"
+    elif pct_b >= 1.0:
+        pattern = "突破上軌 (+2σ)"
+    elif pct_b <= 0.0:
+        pattern = "跌破下軌 (-2σ)"
+    elif squeeze:
+        pattern = "極致擠壓蓄勢"
+
+    parts = [
+        f"%B={pct_b:.2f}",
+        f"帶寬={bw:.1f}%" + (f"(分位{bw_rank:.0f}%)" if bw_rank is not None else ""),
+        f"雙布林:{dbb_zone}",
+    ]
+    if squeeze:
+        parts.append("🔥布林極致擠壓(蓄勢變盤)")
+    if pattern not in ("無", "極致擠壓蓄勢"):
+        parts.append(f"形態:{pattern}")
+
+    return {
+        "pct_b": round(pct_b, 3),
+        "bandwidth_pct": round(bw, 2),
+        "bw_rank_pct": round(bw_rank, 1) if bw_rank is not None else None,
+        "dbb_zone": dbb_zone,
+        "squeeze": squeeze,
+        "pattern": pattern,
+        "bias": bias,
+        "text": "布林戰法：" + "｜".join(parts),
     }
 
 
@@ -949,19 +1037,241 @@ def run_backtest(
                     })
                     qty = 0.0
             equity_curve.append({"time": ts, "equity": round(cash + qty * price, 4)})
+
+    elif strategy in ("bb_trend_master", "bb_mean_reversion", "bb_squeeze_breakout"):
+        bb_period = max(10, min(60, int(params.get("bb_period", 20))))
+        bb_mult = max(1.2, min(3.5, float(params.get("bb_std", 2.0))))
+        allow_short = bool(params.get("allow_short", True))
+
+        close_arr = d["close"].values.astype(float)
+        high_arr = d["high"].values.astype(float)
+        low_arr = d["low"].values.astype(float)
+        open_arr = d["open"].values.astype(float)
+        vol_arr = d["volume"].values.astype(float)
+        ts_arr = d["time"].values.astype(int)
+
+        bb_m_s = d["close"].rolling(bb_period).mean()
+        bb_sd_s = d["close"].rolling(bb_period).std()
+        bb_m = bb_m_s.values
+        bb_u = (bb_m_s + bb_mult * bb_sd_s).values
+        bb_l = (bb_m_s - bb_mult * bb_sd_s).values
+        bb_u1 = (bb_m_s + (bb_mult * 0.5) * bb_sd_s).values
+        bb_l1 = (bb_m_s - (bb_mult * 0.5) * bb_sd_s).values
+        bb_span = np.where((bb_u - bb_l) > 0, (bb_u - bb_l), np.nan)
+        pct_b = (close_arr - bb_l) / bb_span
+        bb_w = np.where(bb_m > 0, (bb_u - bb_l) / bb_m, np.nan)
+        bb_w_pct = pd.Series(bb_w).rolling(60, min_periods=20).rank(pct=True).values
+        vol_ma = pd.Series(vol_arr).rolling(20).mean().values
+
+        rsi = d["rsi14"].values
+        ma25 = d["ma25"].values
+        ema50 = d["ema50"].values
+        atr = d["atr14"].values
+        adx = d["adx14"].values
+        st_dir = d["supertrend_dir"].values
+        sqz_on = d["sqz_on"].values
+        sqz_mom = d["sqz_mom"].values
+
+        pos = 0  # 1=long, -1=short, 0=flat
+        margin = 0.0
+        peak_p = 0.0
+        trough_p = 0.0
+        sl_px = 0.0
+        entry_atr_pct = 0.015
+
+        def _open_long(ts_i, p_i, reason, stop_p, a_pct):
+            nonlocal cash, pos, qty, entry_price, total_fees, peak_p, sl_px, entry_atr_pct
+            fee = cash * fee_rate
+            qty = (cash - fee) / p_i
+            entry_price = p_i
+            peak_p = p_i
+            sl_px = stop_p
+            entry_atr_pct = a_pct
+            total_fees += fee
+            cash = 0.0
+            pos = 1
+            trades.append({
+                "time": ts_i, "side": "buy", "price": round(p_i, 10),
+                "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None, "reason": reason,
+            })
+
+        def _close_long(ts_i, p_i, reason):
+            nonlocal cash, pos, qty, total_fees
+            gross = qty * p_i
+            fee = gross * fee_rate
+            pnl = (p_i - entry_price) * qty - fee - (entry_price * qty * fee_rate)
+            cash = gross - fee
+            total_fees += fee
+            trades.append({
+                "time": ts_i, "side": "sell", "price": round(p_i, 10),
+                "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": reason,
+            })
+            qty = 0.0
+            pos = 0
+
+        def _open_short(ts_i, p_i, reason, stop_p, a_pct):
+            nonlocal cash, pos, qty, entry_price, margin, total_fees, trough_p, sl_px, entry_atr_pct
+            fee = cash * fee_rate
+            margin = cash - fee
+            qty = margin / p_i
+            entry_price = p_i
+            trough_p = p_i
+            sl_px = stop_p
+            entry_atr_pct = a_pct
+            total_fees += fee
+            cash = 0.0
+            pos = -1
+            trades.append({
+                "time": ts_i, "side": "short", "price": round(p_i, 10),
+                "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None, "reason": reason,
+            })
+
+        def _close_short(ts_i, p_i, reason):
+            nonlocal cash, pos, qty, margin, total_fees
+            upnl = (entry_price - p_i) * qty
+            fee = qty * p_i * fee_rate
+            net_val = max(0.0, margin + upnl - fee)
+            orig_cash = margin / (1.0 - fee_rate) if fee_rate < 1.0 else margin
+            pnl = net_val - orig_cash
+            cash = net_val
+            total_fees += fee
+            trades.append({
+                "time": ts_i, "side": "cover", "price": round(p_i, 10),
+                "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": reason,
+            })
+            qty = 0.0
+            margin = 0.0
+            pos = 0
+
+        start_i = max(bb_period + 5, 56)
+        for i in range(1, len(d)):
+            p = float(close_arr[i])
+            ts = int(ts_arr[i])
+            if i >= start_i and not any(np.isnan(x) for x in (bb_m[i], rsi[i], atr[i], ema50[i], ma25[i], pct_b[i], bb_w[i])):
+                atr_pct = max(0.004, float(atr[i]) / p)
+                sl_dist = max(0.014, min(0.055, 2.3 * atr_pct))
+                act_dist = max(0.009, min(0.030, 1.35 * entry_atr_pct))
+                cb_dist = max(0.006, min(0.020, 0.90 * entry_atr_pct))
+                tight_cb = max(0.0045, min(0.014, 0.65 * entry_atr_pct))
+                up_trend = bool(ma25[i] > ema50[i] and ema50[i] > ema50[i - 6] and p > ema50[i])
+                dn_trend = bool(ma25[i] < ema50[i] and ema50[i] < ema50[i - 6] and p < ema50[i])
+
+                if strategy == "bb_trend_master":
+                    w_bot = (
+                        p > open_arr[i] and pct_b[i] > 0.12 and rsi[i] > rsi[i - 1] and rsi[i] <= 48
+                        and any(pct_b[j] < 0.0 for j in range(max(bb_period, i - 14), i - 2))
+                        and low_arr[i] > bb_l[i]
+                    )
+                    m_top = (
+                        p < open_arr[i] and pct_b[i] < 0.88 and rsi[i] < rsi[i - 1] and rsi[i] >= 52
+                        and any(pct_b[j] > 1.0 for j in range(max(bb_period, i - 14), i - 2))
+                        and high_arr[i] < bb_u[i]
+                    )
+                    if pos == 0 and cash > 0:
+                        if up_trend and p > open_arr[i]:
+                            if (low_arr[i - 1] <= bb_l[i - 1] or low_arr[i] <= bb_l[i] or pct_b[i - 1] <= 0.15) and rsi[i] > rsi[i - 1] and rsi[i] <= 48:
+                                _open_long(ts, p, f"多頭回踩布林下軌止跌收陽 (%B={pct_b[i]:.2f})", p * (1.0 - sl_dist), atr_pct)
+                            elif w_bot:
+                                _open_long(ts, p, f"多頭布林 W 底 %B 背離確認 (%B={pct_b[i]:.2f})", p * (1.0 - sl_dist), atr_pct)
+                            elif low_arr[i] <= bb_m[i] and p > bb_m[i] and rsi[i - 1] <= 46 and rsi[i] > rsi[i - 1] and st_dir[i] == 1:
+                                _open_long(ts, p, "多頭回測布林中軌支撐企穩", p * (1.0 - sl_dist), atr_pct)
+                        elif allow_short and dn_trend and p < open_arr[i]:
+                            if (high_arr[i - 1] >= bb_u[i - 1] or high_arr[i] >= bb_u[i] or pct_b[i - 1] >= 0.85) and rsi[i] < rsi[i - 1] and rsi[i] >= 52:
+                                _open_short(ts, p, f"空頭反彈布林上軌受阻收陰 (%B={pct_b[i]:.2f})", p * (1.0 + sl_dist), atr_pct)
+                            elif m_top:
+                                _open_short(ts, p, f"空頭布林 M 頭 %B 背離確認 (%B={pct_b[i]:.2f})", p * (1.0 + sl_dist), atr_pct)
+                            elif high_arr[i] >= bb_m[i] and p < bb_m[i] and rsi[i - 1] >= 54 and rsi[i] < rsi[i - 1] and st_dir[i] == -1:
+                                _open_short(ts, p, "空頭反彈布林中軌受壓收陰", p * (1.0 + sl_dist), atr_pct)
+                    elif pos == 1:
+                        peak_p = max(peak_p, float(high_arr[i]))
+                        if peak_p >= entry_price * (1.0 + act_dist):
+                            cb = tight_cb if peak_p >= entry_price * (1.0 + 3.0 * entry_atr_pct) else cb_dist
+                            sl_px = max(sl_px, max(entry_price * 1.004, peak_p * (1.0 - cb)))
+                        if p <= sl_px:
+                            _close_long(ts, p, "移動停利落袋平多" if p > entry_price else "觸及 ATR 硬止損平多")
+                        elif pct_b[i] >= 1.02 and p >= entry_price * (1.0 + 1.8 * entry_atr_pct) and p < open_arr[i]:
+                            _close_long(ts, p, "觸及布林上軌超買收陰停利")
+                    elif pos == -1:
+                        trough_p = min(trough_p, float(low_arr[i]))
+                        if trough_p <= entry_price * (1.0 - act_dist):
+                            cb = tight_cb if trough_p <= entry_price * (1.0 - 3.0 * entry_atr_pct) else cb_dist
+                            sl_px = min(sl_px, min(entry_price * 0.996, trough_p * (1.0 + cb)))
+                        if p >= sl_px:
+                            _close_short(ts, p, "移動停利落袋平空" if p < entry_price else "觸及 ATR 硬止損平空")
+                        elif pct_b[i] <= -0.02 and p <= entry_price * (1.0 - 1.8 * entry_atr_pct) and p > open_arr[i]:
+                            _close_short(ts, p, "觸及布林下軌超賣收陽停利")
+
+                elif strategy == "bb_mean_reversion":
+                    is_range = bool(not np.isnan(adx[i]) and adx[i] < 26)
+                    if pos == 0 and cash > 0:
+                        if (low_arr[i - 1] < bb_l[i - 1] or low_arr[i] < bb_l[i]) and p > bb_l[i] and p > open_arr[i] and rsi[i] <= 38 and rsi[i] > rsi[i - 1] and (is_range or p > ema50[i]):
+                            stop_p = min(float(low_arr[i]), float(low_arr[i - 1])) * (1.0 - 0.5 * atr_pct)
+                            _open_long(ts, p, f"布林下軌(%B<0)收回帶內止跌做多", stop_p, atr_pct)
+                        elif allow_short and (high_arr[i - 1] > bb_u[i - 1] or high_arr[i] > bb_u[i]) and p < bb_u[i] and p < open_arr[i] and rsi[i] >= 62 and rsi[i] < rsi[i - 1] and (is_range or p < ema50[i]):
+                            stop_p = max(float(high_arr[i]), float(high_arr[i - 1])) * (1.0 + 0.5 * atr_pct)
+                            _open_short(ts, p, f"布林上軌(%B>1)收回帶內遇阻做空", stop_p, atr_pct)
+                    elif pos == 1:
+                        peak_p = max(peak_p, float(high_arr[i]))
+                        if peak_p >= entry_price * (1.0 + act_dist):
+                            sl_px = max(sl_px, max(entry_price * 1.004, peak_p * (1.0 - cb_dist)))
+                        if p >= bb_u1[i] and p >= entry_price * 1.008:
+                            _close_long(ts, p, "均值回歸達 +1σ 目標停利")
+                        elif p <= sl_px:
+                            _close_long(ts, p, "移動停利落袋平多" if p > entry_price else "觸及下軌外止損平多")
+                    elif pos == -1:
+                        trough_p = min(trough_p, float(low_arr[i]))
+                        if trough_p <= entry_price * (1.0 - act_dist):
+                            sl_px = min(sl_px, min(entry_price * 0.996, trough_p * (1.0 + cb_dist)))
+                        if p <= bb_l1[i] and p <= entry_price * 0.992:
+                            _close_short(ts, p, "均值回歸達 -1σ 目標停利")
+                        elif p >= sl_px:
+                            _close_short(ts, p, "移動停利落袋平空" if p < entry_price else "觸及上軌外止損平空")
+
+                elif strategy == "bb_squeeze_breakout":
+                    recent_sqz = any((bb_w_pct[j] <= 0.30 or bool(sqz_on[j])) for j in range(max(bb_period, i - 7), i))
+                    expanding = bool(bb_w[i] > bb_w[i - 1] * 1.02)
+                    vol_ok = bool(vol_ma[i] > 0 and vol_arr[i] >= 1.15 * vol_ma[i])
+                    if pos == 0 and cash > 0:
+                        if recent_sqz and expanding and p > bb_u[i] and p > ema50[i] and st_dir[i] == 1 and sqz_mom[i] > 0 and vol_ok:
+                            _open_long(ts, p, f"布林擠壓向上突破 (帶寬={bb_w[i]*100:.1f}%)", max(float(bb_m[i]), p - 1.6 * float(atr[i])), atr_pct)
+                        elif allow_short and recent_sqz and expanding and p < bb_l[i] and p < ema50[i] and st_dir[i] == -1 and sqz_mom[i] < 0 and vol_ok:
+                            _open_short(ts, p, f"布林擠壓向下跌破 (帶寬={bb_w[i]*100:.1f}%)", min(float(bb_m[i]), p + 1.6 * float(atr[i])), atr_pct)
+                    elif pos == 1:
+                        peak_p = max(peak_p, float(high_arr[i]))
+                        if peak_p >= entry_price + 2.0 * float(atr[i]):
+                            sl_px = max(sl_px, max(entry_price * 1.004, peak_p - 2.0 * float(atr[i]), float(bb_m[i])))
+                        if p <= sl_px or p < bb_l1[i]:
+                            _close_long(ts, p, "擠壓波段移動停利平多" if p > entry_price else "擠壓假突破觸及止損平多")
+                    elif pos == -1:
+                        trough_p = min(trough_p, float(low_arr[i]))
+                        if trough_p <= entry_price - 2.0 * float(atr[i]):
+                            sl_px = min(sl_px, min(entry_price * 0.996, trough_p + 2.0 * float(atr[i]), float(bb_m[i])))
+                        if p >= sl_px or p > bb_u1[i]:
+                            _close_short(ts, p, "擠壓波段移動停利平空" if p < entry_price else "擠壓假突破觸及止損平空")
+
+            cur_eq = cash + (qty * p if pos == 1 else (max(0.0, margin + (entry_price - p) * qty) if pos == -1 else 0.0))
+            equity_curve.append({"time": ts, "equity": round(cur_eq, 4)})
     else:
         raise ValueError(f"不支援的策略: {strategy}")
 
     final_price = float(d.iloc[-1]["close"])
     first_price = float(d.iloc[0]["close"])
-    final_equity = cash + qty * final_price
+    final_equity = equity_curve[-1]["equity"] if equity_curve else (cash + qty * final_price)
     total_return_pct = ((final_equity - initial_capital) / initial_capital * 100) if initial_capital else 0.0
     buy_and_hold_pct = ((final_price - first_price) / first_price * 100) if first_price else 0.0
 
-    # Win rate & max drawdown
-    sell_trades = [t for t in trades if t["side"] == "sell" and t["pnl"] is not None]
-    wins = sum(1 for t in sell_trades if t["pnl"] > 0)
-    win_rate = (wins / len(sell_trades) * 100) if sell_trades else 0.0
+    # Win rate, Profit Factor, Expectancy & max drawdown (supports both Long sell & Short cover)
+    closed_trades = [t for t in trades if t["side"] in ("sell", "cover") and t["pnl"] is not None]
+    win_pnls = [float(t["pnl"]) for t in closed_trades if float(t["pnl"]) > 0]
+    loss_pnls = [abs(float(t["pnl"])) for t in closed_trades if float(t["pnl"]) <= 0]
+    win_rate = (len(win_pnls) / len(closed_trades) * 100) if closed_trades else 0.0
+    gross_win = sum(win_pnls)
+    gross_loss = sum(loss_pnls)
+    profit_factor = round(gross_win / gross_loss, 2) if gross_loss > 0 else (9.99 if gross_win > 0 else 0.0)
+    avg_win = (gross_win / len(win_pnls)) if win_pnls else 0.0
+    avg_loss = (gross_loss / len(loss_pnls)) if loss_pnls else 0.0
+    payoff_ratio = round(avg_win / avg_loss, 2) if avg_loss > 0 else (9.99 if avg_win > 0 else 0.0)
+    expectancy = round(sum(float(t["pnl"]) for t in closed_trades) / len(closed_trades), 2) if closed_trades else 0.0
 
     peak = initial_capital
     max_dd = 0.0
@@ -981,8 +1291,12 @@ def run_backtest(
             "total_return_pct": round(total_return_pct, 2),
             "buy_and_hold_pct": round(buy_and_hold_pct, 2),
             "win_rate_pct": round(win_rate, 2),
+            "profit_factor": profit_factor,
+            "payoff_ratio": payoff_ratio,
+            "expectancy": expectancy,
             "max_drawdown_pct": round(max_dd, 2),
             "total_trades": len(trades),
+            "closed_trades": len(closed_trades),
             "total_fees": round(total_fees, 4),
         },
         "trades": trades,

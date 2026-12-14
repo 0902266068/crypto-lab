@@ -61,25 +61,27 @@ def api_ohlcv(
         summary = build_analysis_summary(ind_df)
 
         candles = []
-        ma7, ma25, bb_u, bb_l = [], [], [], []
+        ma7, ma25, bb_u, bb_m, bb_l = [], [], [], [], []
         for _, r in ind_df.iterrows():
             ts = int(r["time"])
             candles.append({
                 "time": ts,
-                "open": round(float(r["open"]), 6),
-                "high": round(float(r["high"]), 6),
-                "low": round(float(r["low"]), 6),
-                "close": round(float(r["close"]), 6),
+                "open": round(float(r["open"]), 10),
+                "high": round(float(r["high"]), 10),
+                "low": round(float(r["low"]), 10),
+                "close": round(float(r["close"]), 10),
                 "volume": round(float(r["volume"]), 4),
             })
             if pd.notna(r["ma7"]):
-                ma7.append({"time": ts, "value": round(float(r["ma7"]), 6)})
+                ma7.append({"time": ts, "value": round(float(r["ma7"]), 10)})
             if pd.notna(r["ma25"]):
-                ma25.append({"time": ts, "value": round(float(r["ma25"]), 6)})
+                ma25.append({"time": ts, "value": round(float(r["ma25"]), 10)})
             if pd.notna(r["bb_upper"]):
-                bb_u.append({"time": ts, "value": round(float(r["bb_upper"]), 6)})
+                bb_u.append({"time": ts, "value": round(float(r["bb_upper"]), 10)})
+            if pd.notna(r["bb_mid"]):
+                bb_m.append({"time": ts, "value": round(float(r["bb_mid"]), 10)})
             if pd.notna(r["bb_lower"]):
-                bb_l.append({"time": ts, "value": round(float(r["bb_lower"]), 6)})
+                bb_l.append({"time": ts, "value": round(float(r["bb_lower"]), 10)})
 
         return {
             "market": market,
@@ -87,7 +89,7 @@ def api_ohlcv(
             "tv_symbol": to_tradingview_symbol(market, norm_sym),
             "interval": interval,
             "candles": candles,
-            "overlays": {"ma7": ma7, "ma25": ma25, "bb_upper": bb_u, "bb_lower": bb_l},
+            "overlays": {"ma7": ma7, "ma25": ma25, "bb_upper": bb_u, "bb_mid": bb_m, "bb_lower": bb_l},
             "summary": summary,
         }
     except Exception as e:
@@ -98,8 +100,8 @@ class BacktestRequest(BaseModel):
     market: str = "crypto"
     symbol: str = "BTCUSDT"
     interval: str = "1h"
-    limit: int = 300
-    strategy: str = "ma_cross"
+    limit: int = 500
+    strategy: str = "bb_trend_master"
     initial_capital: float = 2000.0
     fee_rate: float = 0.001
     params: Optional[Dict[str, Any]] = None
@@ -108,7 +110,8 @@ class BacktestRequest(BaseModel):
 @app.post("/api/backtest")
 def api_backtest(req: BacktestRequest):
     try:
-        df, norm_sym = fetch_ohlcv(req.market, req.symbol, req.interval, req.limit)
+        lim = max(60, min(1000, int(req.limit or 500)))
+        df, norm_sym = fetch_ohlcv(req.market, req.symbol, req.interval, lim)
         res = run_backtest(
             df,
             strategy=req.strategy,
@@ -117,6 +120,36 @@ def api_backtest(req: BacktestRequest):
             params=req.params,
         )
         res["symbol"] = norm_sym
+        p = req.params or {}
+        bb_period = max(10, min(60, int(p.get("bb_period", 20))))
+        bb_mult = max(1.2, min(3.5, float(p.get("bb_std", 2.0))))
+        ind_df = compute_indicators(df)
+        bb_m_s = ind_df["close"].rolling(bb_period).mean()
+        bb_sd_s = ind_df["close"].rolling(bb_period).std()
+        bb_u_s = bb_m_s + bb_mult * bb_sd_s
+        bb_l_s = bb_m_s - bb_mult * bb_sd_s
+        candles, bb_u, bb_m, bb_l, ma7, ma25 = [], [], [], [], [], []
+        for idx, r in ind_df.iterrows():
+            ts = int(r["time"])
+            candles.append({
+                "time": ts,
+                "open": round(float(r["open"]), 10),
+                "high": round(float(r["high"]), 10),
+                "low": round(float(r["low"]), 10),
+                "close": round(float(r["close"]), 10),
+            })
+            if pd.notna(r["ma7"]):
+                ma7.append({"time": ts, "value": round(float(r["ma7"]), 10)})
+            if pd.notna(r["ma25"]):
+                ma25.append({"time": ts, "value": round(float(r["ma25"]), 10)})
+            if pd.notna(bb_u_s.iloc[idx]):
+                bb_u.append({"time": ts, "value": round(float(bb_u_s.iloc[idx]), 10)})
+            if pd.notna(bb_m_s.iloc[idx]):
+                bb_m.append({"time": ts, "value": round(float(bb_m_s.iloc[idx]), 10)})
+            if pd.notna(bb_l_s.iloc[idx]):
+                bb_l.append({"time": ts, "value": round(float(bb_l_s.iloc[idx]), 10)})
+        res["candles"] = candles
+        res["overlays"] = {"ma7": ma7, "ma25": ma25, "bb_upper": bb_u, "bb_mid": bb_m, "bb_lower": bb_l}
         return res
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))

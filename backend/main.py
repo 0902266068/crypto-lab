@@ -1387,10 +1387,19 @@ def _record_actions(actions):
     del AUTO_STATUS["recent_actions"][30:]
 
 
+_WS_LAST_PROC: Dict[str, float] = {}
+_WS_INFLIGHT: set = set()
+_WS_INFLIGHT_LOCK = threading.Lock()
+
+
 def _handle_ws_tick(sym: str, price: float):
     """Sub-second local price monitor: reacts immediately when live price crosses Long/Short Fib SL/TP or entry zone."""
     if not AUTO_CFG["enabled"]:
         return
+    now_t = time.time()
+    if now_t - _WS_LAST_PROC.get(sym, 0.0) < 0.5:
+        return
+    _WS_LAST_PROC[sym] = now_t
     with _SNAP_LOCK:
         snap = _CRYPTO_SNAPSHOT.get(sym)
     if not snap or snap.get("error") or snap.get("is_stable_or_flat"):
@@ -1493,6 +1502,11 @@ def _handle_ws_tick(sym: str, price: float):
     if not should_trigger:
         return
 
+    with _WS_INFLIGHT_LOCK:
+        if sym in _WS_INFLIGHT:
+            return
+        _WS_INFLIGHT.add(sym)
+
     row_copy = dict(snap)
     row_copy["price"] = price
     req = ScanAllRequest(
@@ -1501,9 +1515,19 @@ def _handle_ws_tick(sym: str, price: float):
         ai_gate=bool(AUTO_CFG["ai_gate"]),
         ollama_model=str(AUTO_CFG["ollama_model"]),
     )
-    with TRADE_LOCK:
-        res = _apply_scan(req, [row_copy])
-    _record_actions(res.get("actions_taken", []))
+
+    def _run_ws_action():
+        try:
+            with TRADE_LOCK:
+                res = _apply_scan(req, [row_copy])
+            _record_actions(res.get("actions_taken", []))
+        except Exception as e:
+            print(f"[ws-action] {sym} error: {e}")
+        finally:
+            with _WS_INFLIGHT_LOCK:
+                _WS_INFLIGHT.discard(sym)
+
+    threading.Thread(target=_run_ws_action, daemon=True, name=f"ws-act-{sym}").start()
 
 
 def _crypto_ws_loop():
@@ -1751,19 +1775,19 @@ def _ai_position_patrol_loop():
 
 
 def _ai_learning_loop():
-    """Continuously study live financial news + closed trades every 30 min to refine ai_memory.json (0% GPU)."""
+    """Continuously study live financial news + closed trades every 30 min to refine ai_memory.json."""
     _AUTO_STOP.wait(45)
     while not _AUTO_STOP.is_set():
         try:
             state = load_state()
             reflect_on_trades(
                 state.get("trades", []),
-                model=AUTO_CFG.get("ollama_model") or "qwen3.5:9b",
+                model=AUTO_CFG.get("ollama_model") or "crypto-trader-ai:latest",
                 live_headlines=LIVE_NEWS_STATE.get("headlines"),
                 fxh_text=LIVE_NEWS_STATE.get("fxh", ""),
             )
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[ai-learning-loop] error: {e}")
         _AUTO_STOP.wait(1800)
 
 

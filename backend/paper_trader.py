@@ -1,44 +1,139 @@
+import copy
 import json
+import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 DATA_FILE = Path(__file__).resolve().parent.parent / "data" / "paper_journal.json"
+BACKUP_FILE = Path(__file__).resolve().parent.parent / "data" / "paper_journal.json.bak"
+
+# Serialises ALL paper-account reads & writes so background auto-trader, WebSocket ticks,
+# parallel AI patrol, and manual UI orders NEVER collide or corrupt the journal.
+TRADE_LOCK = threading.RLock()
+_STATE_CACHE: Optional[Dict[str, Any]] = None
 
 
 def _default_state(initial_cash: float = 2000.0) -> Dict[str, Any]:
     return {
         "initial_cash": float(initial_cash),
         "cash": float(initial_cash),
-        "positions": {},  # symbol -> {"qty": float, "avg_price": float, "market": str}
+        "positions": {},  # symbol -> {"qty": float, "avg_price": float, "market": str, ...}
         "trades": [],     # list of trade dicts with review notes
     }
 
 
-def load_state() -> Dict[str, Any]:
-    if not DATA_FILE.exists():
-        DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-        state = _default_state()
-        save_state(state)
-        return state
+def _atomic_write_json(path: Path, payload: Dict[str, Any], backup: Optional[Path] = None) -> None:
+    """Crash-safe & race-safe atomic JSON write (temp file -> fsync -> os.replace + backup mirror)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, ensure_ascii=False, indent=2)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        return json.loads(DATA_FILE.read_text(encoding="utf-8"))
+        with tmp_path.open("w", encoding="utf-8") as f:
+            f.write(raw)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        # Retry os.replace briefly in case Windows AV/indexer holds a transient read handle
+        last_err: Optional[Exception] = None
+        for _ in range(5):
+            try:
+                os.replace(tmp_path, path)
+                last_err = None
+                break
+            except PermissionError as e:
+                last_err = e
+                time.sleep(0.03)
+        if last_err is not None:
+            raise last_err
+        if backup is not None:
+            bak_tmp = backup.with_name(f"{backup.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                bak_tmp.write_text(raw, encoding="utf-8")
+                os.replace(bak_tmp, backup)
+            except Exception:
+                try:
+                    bak_tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _read_valid_json(path: Path) -> Optional[Dict[str, Any]]:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "cash" in data and isinstance(data.get("positions"), dict) and isinstance(data.get("trades"), list):
+            return data
     except Exception:
-        state = _default_state()
-        save_state(state)
-        return state
+        return None
+    return None
+
+
+def load_state() -> Dict[str, Any]:
+    """Thread-safe state loader backed by RAM cache + backup auto-recovery.
+    NEVER silently resets the account to $2000 on transient read/parse errors!
+    """
+    global _STATE_CACHE
+    with TRADE_LOCK:
+        if _STATE_CACHE is not None:
+            return copy.deepcopy(_STATE_CACHE)
+
+        data = _read_valid_json(DATA_FILE)
+        if data is not None:
+            _STATE_CACHE = data
+            return copy.deepcopy(_STATE_CACHE)
+
+        # Try recovering from backup before ever falling back to default
+        bak = _read_valid_json(BACKUP_FILE)
+        if bak is not None:
+            print("[paper_trader] WARNING: Recovered paper_journal.json from .bak mirror!")
+            _STATE_CACHE = bak
+            _atomic_write_json(DATA_FILE, _STATE_CACHE, backup=None)
+            return copy.deepcopy(_STATE_CACHE)
+
+        # Only initialize default state when BOTH main file and backup genuinely do not exist
+        if not DATA_FILE.exists() and not BACKUP_FILE.exists():
+            _STATE_CACHE = _default_state()
+            _atomic_write_json(DATA_FILE, _STATE_CACHE, backup=BACKUP_FILE)
+            return copy.deepcopy(_STATE_CACHE)
+
+        # If files exist but are unreadable, preserve an emergency copy instead of silently wiping
+        print("[paper_trader] ERROR: paper_journal.json unreadable and no valid backup; preserving corrupt copy.")
+        try:
+            corrupt_copy = DATA_FILE.with_name(f"paper_journal_corrupt_{int(time.time())}.json")
+            corrupt_copy.write_bytes(DATA_FILE.read_bytes())
+        except Exception:
+            pass
+        _STATE_CACHE = _default_state()
+        _atomic_write_json(DATA_FILE, _STATE_CACHE, backup=BACKUP_FILE)
+        return copy.deepcopy(_STATE_CACHE)
 
 
 def save_state(state: Dict[str, Any]) -> None:
-    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-    DATA_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    global _STATE_CACHE
+    with TRADE_LOCK:
+        _STATE_CACHE = copy.deepcopy(state)
+        _atomic_write_json(DATA_FILE, _STATE_CACHE, backup=BACKUP_FILE)
 
 
 def reset_account(initial_cash: float = 2000.0) -> Dict[str, Any]:
-    state = _default_state(initial_cash)
-    save_state(state)
-    return state
+    """Explicit user-requested account reset (thread-safe & atomic)."""
+    global _STATE_CACHE
+    with TRADE_LOCK:
+        state = _default_state(initial_cash)
+        _STATE_CACHE = copy.deepcopy(state)
+        _atomic_write_json(DATA_FILE, _STATE_CACHE, backup=BACKUP_FILE)
+        return copy.deepcopy(state)
 
 
 def _execute_paper_trade_unlocked(
@@ -76,7 +171,7 @@ def _execute_paper_trade_unlocked(
         pos["side"] = "long"
         pos["opened_at"] = pos.get("opened_at") or ts
         state["positions"][symbol] = pos
-        state["cash"] = round(state["cash"] - amount, 4)
+        state["cash"] = round(max(0.0, state["cash"] - amount), 4)
         pnl = None
     elif side == "sell":
         if pos["qty"] <= 0 or pos_side != "long":
@@ -110,7 +205,7 @@ def _execute_paper_trade_unlocked(
         pos["side"] = "short"
         pos["opened_at"] = pos.get("opened_at") or ts
         state["positions"][symbol] = pos
-        state["cash"] = round(state["cash"] - amount, 4)
+        state["cash"] = round(max(0.0, state["cash"] - amount), 4)
         pnl = None
     elif side == "cover":
         if pos["qty"] <= 0 or pos_side != "short":
@@ -148,6 +243,9 @@ def _execute_paper_trade_unlocked(
         "note": note,
     }
     state["trades"].insert(0, trade)
+    # Keep up to 1000 trades so history & AI learning never lose data while keeping file fast
+    if len(state["trades"]) > 1000:
+        state["trades"] = state["trades"][:1000]
     save_state(state)
     return state
 
@@ -159,26 +257,26 @@ def update_position_meta(symbol: str, **kwargs) -> Dict[str, Any]:
         pos = state.get("positions", {}).get(symbol)
         if not pos:
             return state
+        changed = False
         for k, v in kwargs.items():
-            if v is not None:
+            if v is not None and pos.get(k) != v:
                 pos[k] = v
-        state["positions"][symbol] = pos
-        save_state(state)
+                changed = True
+        if changed:
+            state["positions"][symbol] = pos
+            save_state(state)
         return state
 
 
 def update_trade_note(trade_id: str, note: str) -> Dict[str, Any]:
-    state = load_state()
-    for t in state["trades"]:
-        if t["id"] == trade_id:
-            t["note"] = note
-            break
-    save_state(state)
-    return state
-
-
-# Serialises paper-account writes so the background auto-trader and manual UI orders never collide.
-TRADE_LOCK = threading.RLock()
+    with TRADE_LOCK:
+        state = load_state()
+        for t in state["trades"]:
+            if t["id"] == trade_id:
+                t["note"] = note
+                break
+        save_state(state)
+        return state
 
 
 def execute_paper_trade(

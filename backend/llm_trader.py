@@ -86,35 +86,53 @@ _DEFAULT_KNOWLEDGE = [
 ]
 
 
+MEMORY_BACKUP_FILE = Path(__file__).resolve().parent.parent / "data" / "ai_memory.json.bak"
+_REFLECT_LOCK = threading.Lock()
+
+
 def load_ai_memory() -> Dict[str, Any]:
     with _MEMORY_LOCK:
-        if not MEMORY_FILE.exists():
-            return {
-                "rules": list(_DEFAULT_RULES),
-                "knowledge": list(_DEFAULT_KNOWLEDGE),
-                "reviews": [],
-                "updated_at": None,
-            }
-        try:
-            mem = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
-            if not mem.get("rules"):
-                mem["rules"] = list(_DEFAULT_RULES)
-            if not mem.get("knowledge"):
-                mem["knowledge"] = list(_DEFAULT_KNOWLEDGE)
-            return mem
-        except Exception:
-            return {
-                "rules": list(_DEFAULT_RULES),
-                "knowledge": list(_DEFAULT_KNOWLEDGE),
-                "reviews": [],
-                "updated_at": None,
-            }
+        for path in (MEMORY_FILE, MEMORY_BACKUP_FILE):
+            if not path.exists():
+                continue
+            try:
+                mem = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(mem, dict):
+                    if not mem.get("rules"):
+                        mem["rules"] = list(_DEFAULT_RULES)
+                    if not mem.get("knowledge"):
+                        mem["knowledge"] = list(_DEFAULT_KNOWLEDGE)
+                    return mem
+            except Exception:
+                continue
+        return {
+            "rules": list(_DEFAULT_RULES),
+            "knowledge": list(_DEFAULT_KNOWLEDGE),
+            "reviews": [],
+            "updated_at": None,
+        }
 
 
 def save_ai_memory(mem: Dict[str, Any]) -> None:
     with _MEMORY_LOCK:
         MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        MEMORY_FILE.write_text(json.dumps(mem, ensure_ascii=False, indent=2), encoding="utf-8")
+        raw = json.dumps(mem, ensure_ascii=False, indent=2)
+        tmp = MEMORY_FILE.with_name(f"{MEMORY_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(raw, encoding="utf-8")
+            os.replace(tmp, MEMORY_FILE)
+            try:
+                bak_tmp = MEMORY_BACKUP_FILE.with_name(f"{MEMORY_BACKUP_FILE.name}.{os.getpid()}.tmp")
+                bak_tmp.write_text(raw, encoding="utf-8")
+                os.replace(bak_tmp, MEMORY_BACKUP_FILE)
+            except Exception:
+                pass
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 def format_ai_memory() -> str:
@@ -216,10 +234,10 @@ def freellm_chat_json(
         base_url = _detect_base_url(env)
         primary = (model or env.get("FREELLMAPI_MODEL", "")).strip()
         candidates = _freellm_candidates(primary)
-        per_try_timeout = min(max(timeout, 15.0), 22.0)
+        per_try_timeout = min(max(timeout, 9.0), 12.0)
         with _FREELM_SEM:
             with httpx.Client(timeout=per_try_timeout) as client:
-                for use_model in candidates[:5]:
+                for use_model in candidates[:2]:
                     try:
                         req_body: Dict[str, Any] = {
                             "model": use_model,
@@ -518,16 +536,17 @@ def reflect_on_trades(
 請嚴格只回傳 JSON：
 {{"rules": ["守則1", "守則2", ...], "knowledge": ["【分類】財經知識或操作手法1", ...], "summary": "一句話總結本次複盤與學習重點(45字內)"}}"""
 
-    # Safe 0% GPU Mode: use FreeLLMAPI smart failover for reflection so RTX 3080 stays 0% load,
-    # while STILL compiling/updating local Ollama crypto-trader-ai:latest metadata (/api/create uses 0% GPU!).
-    data, err, used = freellm_chat_json(prompt, "", timeout=20.0)
+    # Unified Router: FreeLLMAPI -> RTX 3080 Serialized Safe Mode -> Auto-Recovery back to FreeLLMAPI
+    data, err, used = freellm_chat_json(prompt, "", timeout=12.0)
     if data is not None:
-        used = f"FreeLLM:{used}"
+        used = used if (used or "").startswith(("Local3080:", "LocalCPU:")) else f"FreeLLM:{used}"
     else:
-        ol_target = model or BASE_OLLAMA_MODEL
+        ol_target = model or LOCAL_TRADER_MODEL
         data, err, used = _ollama_chat_json(prompt, ol_target, timeout=45.0)
         if data is not None:
-            used = f"Ollama:{used}"
+            used = f"Local3080:{used}"
+        else:
+            print(f"[ai-reflect] Reflection failed: {err}")
 
     if data and isinstance(data.get("rules"), list):
         clean_rules = [str(x).strip() for x in data["rules"] if str(x).strip()][:10]
@@ -556,6 +575,7 @@ def reflect_on_trades(
                 mem["local_model_synced_at"] = int(time.time())
                 mem["local_sync_note"] = sync_msg
             save_ai_memory(mem)
+            print(f"[ai-reflect] Learned & saved via {used}: {rev_summary} (samples={mem.get('training_samples')})")
     return mem
 
 
@@ -565,9 +585,18 @@ def reflect_and_learn_async(
     live_headlines: List[str] | None = None,
     fxh_text: str = "",
 ) -> None:
+    def _runner():
+        if not _REFLECT_LOCK.acquire(blocking=False):
+            return
+        try:
+            reflect_on_trades(trades, model, live_headlines, fxh_text)
+        except Exception as e:
+            print(f"[ai-reflect] Async error: {e}")
+        finally:
+            _REFLECT_LOCK.release()
+
     threading.Thread(
-        target=reflect_on_trades,
-        args=(trades, model, live_headlines, fxh_text),
+        target=_runner,
         daemon=True,
         name="ai-reflect",
     ).start()
@@ -904,10 +933,10 @@ RSI：{row.get('rsi14')}
 
 請只回傳 JSON：{{"approve": true 或 false, "reason": "30字內繁體中文理由"}}"""
     # Safe 0% GPU Mode: FreeLLMAPI smart failover handles 24/7 entry gate in ~1.5s with zero RTX 3080 spikes!
-    d, err, used = freellm_chat_json(prompt, "", timeout=15.0)
+    d, err, used = freellm_chat_json(prompt, "", timeout=12.0)
     if d is None:
         return None, err
-    tag = f"FreeLLM:{used}"
+    tag = used if (used or "").startswith(("Local3080:", "LocalCPU:")) else f"FreeLLM:{used}"
     ap = d.get("approve")
     if isinstance(ap, str):
         ap = ap.strip().lower() in ("true", "yes", "是", "核准")

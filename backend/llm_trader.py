@@ -170,14 +170,19 @@ def freellm_chat_json(prompt: str, model: str = "", timeout: float = 18.0) -> Tu
     primary = (model or env.get("FREELLMAPI_MODEL", "")).strip()
     candidates = _freellm_candidates(primary)
     last_err = ""
-    per_try_timeout = min(timeout, 12.0)
+    per_try_timeout = min(max(timeout, 22.0), 25.0)
     with httpx.Client(timeout=per_try_timeout) as client:
         for use_model in candidates[:5]:
             try:
                 r = client.post(
                     f"{base_url}/v1/chat/completions",
                     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    json={"model": use_model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
+                    json={
+                        "model": use_model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.2,
+                        "reasoning_effort": "low",
+                    },
                 )
                 if r.status_code == 429:
                     _FREELM_PAUSED[use_model] = time.time() + 1800  # skip rate-limited provider for 30 min

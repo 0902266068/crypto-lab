@@ -1103,8 +1103,8 @@ def _apply_scan(req: ScanAllRequest, rows):
             if r.get("is_stable_or_flat"):
                 reason = f"振幅過低({r.get('range_pct', 0)}%)，自動排除穩定幣/無波動標的"
             else:
-                max_pos = int(AUTO_CFG.get("max_positions", 4))
-                daily_limit = float(AUTO_CFG.get("daily_loss_limit_pct", -4.0))
+                max_pos = int(AUTO_CFG.get("max_positions", 20))
+                daily_limit = float(AUTO_CFG.get("daily_loss_limit_pct", -10.0))
                 min_qscore = int(AUTO_CFG.get("min_quant_score", 75))
                 cur_daily_pnl = _daily_realized_pnl_pct(state)
                 open_cnt = len(state.get("positions") or {})
@@ -1252,7 +1252,7 @@ AUTO_CFG: Dict[str, Any] = {
     "enabled": True, "order_amount": 400.0, "crypto_sec": 60, "stock_sec": 120,
     "ai_gate": True, "ollama_model": "crypto-trader-ai:latest",
     "trailing_enabled": True, "trailing_activate_pct": 1.2, "trailing_callback_pct": 1.0,
-    "min_quant_score": 75, "max_positions": 4, "daily_loss_limit_pct": -4.0,
+    "min_quant_score": 75, "max_positions": 20, "daily_loss_limit_pct": -10.0,
 }
 AUTO_STATUS: Dict[str, Any] = {
     "crypto": {"last_run": None, "error": ""},
@@ -1559,7 +1559,7 @@ def _patrol_open_positions_once():
     if not positions:
         return {"reviewed": [], "actions": []}
     reviewed, actions = [], []
-    with ThreadPoolExecutor(max_workers=min(4, len(positions))) as ex:
+    with ThreadPoolExecutor(max_workers=min(8, len(positions))) as ex:
         futs = [ex.submit(_patrol_single_position, sym, pos, state) for sym, pos in positions.items()]
         for f in futs:
             try:
@@ -1699,9 +1699,9 @@ def api_auto_config(req: AutoConfigRequest):
         AUTO_CFG["trailing_callback_pct"] = round(float(req.trailing_callback_pct), 2)
     if req.min_quant_score is not None and 50 <= req.min_quant_score <= 95:
         AUTO_CFG["min_quant_score"] = int(req.min_quant_score)
-    if req.max_positions is not None and 1 <= req.max_positions <= 10:
+    if req.max_positions is not None and 1 <= req.max_positions <= 50:
         AUTO_CFG["max_positions"] = int(req.max_positions)
-    if req.daily_loss_limit_pct is not None and -20.0 <= req.daily_loss_limit_pct <= -1.0:
+    if req.daily_loss_limit_pct is not None and -50.0 <= req.daily_loss_limit_pct <= -1.0:
         AUTO_CFG["daily_loss_limit_pct"] = round(float(req.daily_loss_limit_pct), 1)
     return api_auto_status()
 

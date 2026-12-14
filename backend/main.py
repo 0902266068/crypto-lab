@@ -1309,6 +1309,10 @@ def _handle_ws_tick(sym: str, price: float):
                 trailing_active=tr["trailing_active"],
                 locked_pnl_pct=tr["locked_pnl_pct"],
             )
+        # Event-driven instant AI patrol whenever position moves >= 1.0% since last AI check!
+        last_ai_pnl = pos.get("ai_review_pnl")
+        if last_ai_pnl is not None and abs(pnl_pct - float(last_ai_pnl)) >= 1.0:
+            _trigger_event_patrol_async(sym)
         if pos_side == "short":
             if (
                 tr["hit_trailing"]
@@ -1471,103 +1475,135 @@ def _live_news_loop():
         _AUTO_STOP.wait(5)
 
 
+_LAST_EVENT_PATROL: Dict[str, float] = {}
+
+
+def _patrol_single_position(sym: str, pos: Dict[str, Any], state: Dict[str, Any]):
+    if not pos or float(pos.get("qty") or 0) <= 0:
+        return None, None
+    mkt = pos.get("market") or ("crypto" if sym.endswith("USDT") else "us")
+    row = _scan_one((mkt, sym, sym.replace("USDT", "")))
+    if row.get("error") or row.get("price") is None:
+        return None, None
+    price = float(row["price"])
+    avg_p = float(pos.get("avg_price") or 0)
+    pos_side = pos.get("side", "long")
+    res, err = review_open_position_ai(
+        row=row,
+        pos=pos,
+        live_headlines=LIVE_NEWS_STATE.get("headlines"),
+        fxh_text=LIVE_NEWS_STATE.get("fxh", ""),
+        trades=state.get("trades", []),
+    )
+    if not res:
+        return None, None
+    thought = res["thought"]
+    rev_item = {"symbol": sym, "action": res["action"], "thought": thought, "new_sl": res["new_sl"], "new_tp": res["new_tp"]}
+    pnl_pct = ((avg_p - price) / avg_p * 100.0) if (pos_side == "short" and avg_p > 0) else (((price - avg_p) / avg_p * 100.0) if avg_p > 0 else 0.0)
+    allow_ai_close = (pnl_pct >= 1.2 or pnl_pct <= -2.5)
+    act_txt = None
+    if res["action"] == "close" and AUTO_CFG["enabled"] and allow_ai_close:
+        close_side = "cover" if pos_side == "short" else "sell"
+        lbl = "平空" if pos_side == "short" else "平多"
+        try:
+            with TRADE_LOCK:
+                cur_st = load_state()
+                cur_pos = cur_st.get("positions", {}).get(sym)
+                if cur_pos and float(cur_pos.get("qty") or 0) > 0:
+                    cur_st = execute_paper_trade(
+                        market=mkt,
+                        symbol=sym,
+                        side=close_side,
+                        price=price,
+                        amount=float(cur_pos["qty"]) * price,
+                        note=f"[AI自主巡檢{lbl}] {thought}",
+                    )
+                    act_txt = f"AI自主{lbl} {sym} @ {price}（{thought}）"
+                    reflect_and_learn_async(
+                        cur_st.get("trades", []),
+                        AUTO_CFG.get("ollama_model") or "crypto-trader-ai:latest",
+                        LIVE_NEWS_STATE.get("headlines"),
+                        LIVE_NEWS_STATE.get("fxh", ""),
+                    )
+        except Exception:
+            pass
+    else:
+        updates: Dict[str, Any] = {
+            "ai_review": thought,
+            "ai_review_time": int(time.time()),
+            "ai_review_pnl": round(pnl_pct, 2),
+        }
+        cur_sl = pos.get("sl_price")
+        if res["new_sl"] and pnl_pct >= 1.2 and avg_p > 0:
+            nsl = float(res["new_sl"])
+            if pos_side == "short":
+                if nsl >= price * 1.0085 and nsl <= avg_p * 0.9955 and (not cur_sl or nsl < cur_sl):
+                    updates["sl_price"] = round(nsl, 10)
+            else:
+                if nsl <= price * 0.9915 and nsl >= avg_p * 1.0045 and (not cur_sl or nsl > cur_sl):
+                    updates["sl_price"] = round(nsl, 10)
+        if res["new_tp"] and avg_p > 0:
+            ntp = float(res["new_tp"])
+            if pos_side == "short" and ntp <= avg_p * 0.982 and ntp < price:
+                updates["tp_price"] = round(ntp, 10)
+            elif pos_side == "long" and ntp >= avg_p * 1.018 and ntp > price:
+                updates["tp_price"] = round(ntp, 10)
+        update_position_meta(sym, **updates)
+    return rev_item, act_txt
+
+
 def _patrol_open_positions_once():
-    """Autonomous AI patrol: actively researches every open position and closes or tightens SL/TP."""
+    """Autonomous parallel AI patrol: researches ALL open positions simultaneously (~5s total)."""
     state = load_state()
     positions = dict(state.get("positions") or {})
     if not positions:
         return {"reviewed": [], "actions": []}
-    reviewed = []
-    actions = []
-    for sym, pos in positions.items():
-        if not pos or float(pos.get("qty") or 0) <= 0:
-            continue
-        mkt = pos.get("market") or ("crypto" if sym.endswith("USDT") else "us")
-        row = _scan_one((mkt, sym, sym.replace("USDT", "")))
-        if row.get("error") or row.get("price") is None:
-            continue
-        price = float(row["price"])
-        avg_p = float(pos.get("avg_price") or 0)
-        pos_side = pos.get("side", "long")
-        res, err = review_open_position_ai(
-            row=row,
-            pos=pos,
-            live_headlines=LIVE_NEWS_STATE.get("headlines"),
-            fxh_text=LIVE_NEWS_STATE.get("fxh", ""),
-            trades=state.get("trades", []),
-        )
-        if not res:
-            continue
-        thought = res["thought"]
-        reviewed.append({"symbol": sym, "action": res["action"], "thought": thought, "new_sl": res["new_sl"], "new_tp": res["new_tp"]})
-        pnl_pct = ((avg_p - price) / avg_p * 100.0) if (pos_side == "short" and avg_p > 0) else (((price - avg_p) / avg_p * 100.0) if avg_p > 0 else 0.0)
-        # Anti-whipsaw guard: NEVER allow AI patrol to close inside the -2.5% ~ +1.2% normal noise band!
-        allow_ai_close = (pnl_pct >= 1.2 or pnl_pct <= -2.5)
-        if res["action"] == "close" and AUTO_CFG["enabled"] and allow_ai_close:
-            close_side = "cover" if pos_side == "short" else "sell"
-            lbl = "平空" if pos_side == "short" else "平多"
+    reviewed, actions = [], []
+    with ThreadPoolExecutor(max_workers=min(4, len(positions))) as ex:
+        futs = [ex.submit(_patrol_single_position, sym, pos, state) for sym, pos in positions.items()]
+        for f in futs:
             try:
-                with TRADE_LOCK:
-                    cur_st = load_state()
-                    cur_pos = cur_st.get("positions", {}).get(sym)
-                    if cur_pos and float(cur_pos.get("qty") or 0) > 0:
-                        cur_st = execute_paper_trade(
-                            market=mkt,
-                            symbol=sym,
-                            side=close_side,
-                            price=price,
-                            amount=float(cur_pos["qty"]) * price,
-                            note=f"[AI自主巡檢{lbl}] {thought}",
-                        )
-                        actions.append(f"AI自主{lbl} {sym} @ {price}（{thought}）")
-                        reflect_and_learn_async(
-                            cur_st.get("trades", []),
-                            AUTO_CFG.get("ollama_model") or "crypto-trader-ai:latest",
-                            LIVE_NEWS_STATE.get("headlines"),
-                            LIVE_NEWS_STATE.get("fxh", ""),
-                        )
+                rev_item, act_txt = f.result()
+                if rev_item:
+                    reviewed.append(rev_item)
+                if act_txt:
+                    actions.append(act_txt)
             except Exception:
                 pass
-        else:
-            # Update AI thought; STRICT anti-choke guard on SL/TP so noise NEVER stops out healthy trades!
-            updates: Dict[str, Any] = {
-                "ai_review": thought,
-                "ai_review_time": int(time.time()),
-            }
-            cur_sl = pos.get("sl_price")
-            # ONLY allow AI Patrol to tighten SL once position is ALREADY >= +1.2% in profit,
-            # AND must keep >= 0.85% breathing room from live price AND >= +0.45% locked profit from avg_p!
-            if res["new_sl"] and pnl_pct >= 1.2 and avg_p > 0:
-                nsl = float(res["new_sl"])
-                if pos_side == "short":
-                    if nsl >= price * 1.0085 and nsl <= avg_p * 0.9955 and (not cur_sl or nsl < cur_sl):
-                        updates["sl_price"] = round(nsl, 10)
-                else:
-                    if nsl <= price * 0.9915 and nsl >= avg_p * 1.0045 and (not cur_sl or nsl > cur_sl):
-                        updates["sl_price"] = round(nsl, 10)
-            # TP MUST ALWAYS guarantee >= +1.8% real profit relative to ENTRY price (avg_p), NEVER a loss!
-            if res["new_tp"] and avg_p > 0:
-                ntp = float(res["new_tp"])
-                if pos_side == "short" and ntp <= avg_p * 0.982 and ntp < price:
-                    updates["tp_price"] = round(ntp, 10)
-                elif pos_side == "long" and ntp >= avg_p * 1.018 and ntp > price:
-                    updates["tp_price"] = round(ntp, 10)
-            update_position_meta(sym, **updates)
     if actions:
         _record_actions(actions)
     return {"reviewed": reviewed, "actions": actions}
 
 
+def _trigger_event_patrol_async(sym: str):
+    """Event-driven instant AI patrol when a held position moves >= 1.0% on live WebSocket ticks."""
+    now = time.time()
+    if now - _LAST_EVENT_PATROL.get(sym, 0.0) < 45.0:
+        return
+    _LAST_EVENT_PATROL[sym] = now
+    def _job():
+        try:
+            st = load_state()
+            pos = (st.get("positions") or {}).get(sym)
+            if pos:
+                _, act_txt = _patrol_single_position(sym, pos, st)
+                if act_txt:
+                    _record_actions([act_txt])
+        except Exception:
+            pass
+    threading.Thread(target=_job, daemon=True, name=f"ai-patrol-{sym}").start()
+
+
 def _ai_position_patrol_loop():
-    """Every 3 minutes, autonomously research all open positions (0% local GPU load)."""
-    _AUTO_STOP.wait(20)
+    """Every 60 seconds, autonomously research all open positions in parallel (0% local GPU load)."""
+    _AUTO_STOP.wait(15)
     while not _AUTO_STOP.is_set():
         if AUTO_CFG["enabled"]:
             try:
                 _patrol_open_positions_once()
             except Exception:
                 pass
-        _AUTO_STOP.wait(180)
+        _AUTO_STOP.wait(60)
 
 
 def _ai_learning_loop():

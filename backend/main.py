@@ -1518,7 +1518,7 @@ def _handle_ws_tick(sym: str, price: float):
 
     def _run_ws_action():
         try:
-            with TRADE_LOCK:
+            with _SCAN_EXEC_LOCK:
                 res = _apply_scan(req, [row_copy])
             _record_actions(res.get("actions_taken", []))
         except Exception as e:

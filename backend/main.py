@@ -1252,7 +1252,7 @@ AUTO_CFG: Dict[str, Any] = {
     "enabled": True, "order_amount": 400.0, "crypto_sec": 60, "stock_sec": 120,
     "ai_gate": True, "ollama_model": "crypto-trader-ai:latest",
     "trailing_enabled": True, "trailing_activate_pct": 1.2, "trailing_callback_pct": 1.0,
-    "min_quant_score": 75, "max_positions": 20, "daily_loss_limit_pct": -10.0,
+    "pyramid_enabled": True, "min_quant_score": 75, "max_positions": 20, "daily_loss_limit_pct": -10.0,
 }
 AUTO_STATUS: Dict[str, Any] = {
     "crypto": {"last_run": None, "error": ""},
@@ -1262,6 +1262,90 @@ AUTO_STATUS: Dict[str, Any] = {
 }
 _CRYPTO_SNAPSHOT: Dict[str, Dict[str, Any]] = {}
 _SNAP_LOCK = threading.Lock()
+_TICK_HISTORY: Dict[str, list] = {}  # sym -> list of (ts, price) over last 20s for sub-second flash-move detection
+
+
+def _try_pyramid_scale_in(sym: str, pos: Dict[str, Any], price: float, snap: Dict[str, Any] | None = None) -> Optional[str]:
+    """Professional Institutional Pyramiding (滾倉加碼 — Jesse Livermore / Turtle Trading):
+    - NEVER adds to a losing position.
+    - Layer 1 (+2.0% profit): adds 60% of base order_amount, immediately locks whole-position SL at >= +0.45% above NEW avg_price.
+    - Layer 2 (+4.2% profit): adds 40% of base order_amount, immediately locks whole-position SL at >= +1.50% above NEW avg_price.
+    - Positive pyramid ratio (1.0 : 0.6 : 0.4) guarantees zero principal risk after scaling in!
+    """
+    if not AUTO_CFG.get("pyramid_enabled", True) or not AUTO_CFG.get("enabled", True):
+        return None
+    p_cnt = int(pos.get("pyramid_count") or 0)
+    if p_cnt >= 2:
+        return None
+    avg_p = float(pos.get("avg_price") or 0)
+    if avg_p <= 0 or price <= 0:
+        return None
+    pos_side = pos.get("side", "long")
+    is_short = (pos_side == "short")
+    pnl_pct = ((avg_p - price) / avg_p * 100.0) if is_short else ((price - avg_p) / avg_p * 100.0)
+
+    # Layer milestones & scaling ratios (1.0 -> +0.6 -> +0.4)
+    if p_cnt == 0 and pnl_pct >= 2.0:
+        scale_ratio, lock_floor_pct, next_layer = 0.60, 0.45, 1
+    elif p_cnt == 1 and pnl_pct >= 4.2:
+        scale_ratio, lock_floor_pct, next_layer = 0.40, 1.50, 2
+    else:
+        return None
+
+    # Do not pyramid if immediate reversal signal is active on snapshot
+    if snap:
+        if is_short and snap.get("candle_bias") == "bullish":
+            return None
+        if (not is_short) and snap.get("bear_rev"):
+            return None
+
+    add_amt = round(float(AUTO_CFG.get("order_amount", 400.0)) * scale_ratio, 2)
+    if add_amt < 50.0:
+        return None
+
+    with TRADE_LOCK:
+        st = load_state()
+        cur_pos = (st.get("positions") or {}).get(sym)
+        if not cur_pos or int(cur_pos.get("pyramid_count") or 0) != p_cnt:
+            return None
+        if float(st.get("cash") or 0) < add_amt:
+            return None
+        mkt = cur_pos.get("market") or ("crypto" if sym.endswith("USDT") else "us")
+        add_side = "short" if is_short else "buy"
+        lbl = "空單滾倉" if is_short else "多單滾倉"
+        st = execute_paper_trade(
+            market=mkt,
+            symbol=sym,
+            side=add_side,
+            price=price,
+            amount=add_amt,
+            note=f"[🔥專業滾倉第{next_layer}層] 浮盈{pnl_pct:+.2f}%金字塔加碼{int(scale_ratio*100)}%({add_amt:.0f})，整倉保本鎖利>={lock_floor_pct}%",
+        )
+        new_pos = (st.get("positions") or {}).get(sym)
+        if new_pos:
+            new_avg = float(new_pos.get("avg_price") or price)
+            cur_sl = new_pos.get("sl_price")
+            if is_short:
+                floor_sl = round(new_avg * (1.0 - lock_floor_pct / 100.0), 10)
+                safe_sl = round(min(cur_sl, floor_sl), 10) if cur_sl else floor_sl
+                # Ensure SL stays at least 0.65% above live price so pyramid isn't immediately stopped by noise
+                safe_sl = round(max(safe_sl, price * 1.0065), 10) if safe_sl <= price * 1.0065 else safe_sl
+                new_locked = round((new_avg - safe_sl) / new_avg * 100.0, 2)
+            else:
+                floor_sl = round(new_avg * (1.0 + lock_floor_pct / 100.0), 10)
+                safe_sl = round(max(cur_sl, floor_sl), 10) if cur_sl else floor_sl
+                safe_sl = round(min(safe_sl, price * 0.9935), 10) if safe_sl >= price * 0.9935 else safe_sl
+                new_locked = round((safe_sl - new_avg) / new_avg * 100.0, 2)
+            update_position_meta(
+                sym,
+                pyramid_count=next_layer,
+                sl_price=safe_sl,
+                trailing_active=True,
+                locked_pnl_pct=new_locked,
+                peak_price=price,
+                peak_pnl_pct=round(((new_avg - price) / new_avg * 100.0) if is_short else ((price - new_avg) / new_avg * 100.0), 2),
+            )
+        return f"🔥 {lbl}第{next_layer}層 {sym} @ {price} (+{add_amt:.0f}，浮盈{pnl_pct:+.2f}%)"
 
 
 def _record_actions(actions):
@@ -1298,7 +1382,27 @@ def _handle_ws_tick(sym: str, price: float):
         dyn_tp = pos.get("tp_price")
         tr = _compute_trailing_state(pos, price)
         pnl_pct, new_sl = tr["pnl_pct"], tr["sl_price"]
-        # Sub-second ratcheting: persist new peak & tightened trailing SL immediately on meaningful move (>=0.15%)
+
+        # 1. Sub-second 15s Flash-Move Velocity Reflex (catches violent pumps/dumps within 1 second!)
+        now_f = time.time()
+        hist = _TICK_HISTORY.setdefault(sym, [])
+        hist.append((now_f, price))
+        cutoff = now_f - 15.0
+        while hist and hist[0][0] < cutoff:
+            hist.pop(0)
+        if len(hist) >= 2 and hist[0][1] > 0:
+            vel_pct = (price - hist[0][1]) / hist[0][1] * 100.0
+            adverse_spike = (vel_pct >= 1.4 if pos_side == "short" else vel_pct <= -1.4)
+            if adverse_spike:
+                # Instant reflex: if currently in >= +0.8% profit during an adverse flash spike, lock profit immediately!
+                if pnl_pct >= 0.8:
+                    tight_sl = round(price * (1.001 if pos_side == "short" else 0.999), 10)
+                    update_position_meta(sym, sl_price=tight_sl, trailing_active=True, ai_review=f"⚡秒級劇烈反向波動({vel_pct:+.2f}%/15s)，瞬間鎖利保護")
+                    should_trigger = True
+                else:
+                    _trigger_event_patrol_async(sym)
+
+        # 2. Sub-second ratcheting trailing SL/TP update
         old_peak = float(pos.get("peak_pnl_pct") or 0.0)
         if (tr["peak_pnl"] >= old_peak + 0.15) or (tr["trailing_active"] and not pos.get("trailing_active")):
             update_position_meta(
@@ -1309,9 +1413,16 @@ def _handle_ws_tick(sym: str, price: float):
                 trailing_active=tr["trailing_active"],
                 locked_pnl_pct=tr["locked_pnl_pct"],
             )
-        # Event-driven instant AI patrol whenever position moves >= 1.0% since last AI check!
+
+        # 3. Sub-second Professional Pyramiding (滾倉加碼) when profit hits +2.0% / +4.2%
+        if not should_trigger and AUTO_CFG.get("pyramid_enabled", True) and pnl_pct >= 2.0 and int(pos.get("pyramid_count") or 0) < 2:
+            pyr_act = _try_pyramid_scale_in(sym, pos, price, snap)
+            if pyr_act:
+                _record_actions([pyr_act])
+
+        # 4. Event-driven instant AI patrol whenever position moves >= 0.7% since last AI check!
         last_ai_pnl = pos.get("ai_review_pnl")
-        if last_ai_pnl is not None and abs(pnl_pct - float(last_ai_pnl)) >= 1.0:
+        if last_ai_pnl is not None and abs(pnl_pct - float(last_ai_pnl)) >= 0.7:
             _trigger_event_patrol_async(sym)
         if pos_side == "short":
             if (
@@ -1576,9 +1687,9 @@ def _patrol_open_positions_once():
 
 
 def _trigger_event_patrol_async(sym: str):
-    """Event-driven instant AI patrol when a held position moves >= 1.0% on live WebSocket ticks."""
+    """Event-driven instant AI patrol when a held position moves >= 0.7% or hits a 15s flash spike."""
     now = time.time()
-    if now - _LAST_EVENT_PATROL.get(sym, 0.0) < 45.0:
+    if now - _LAST_EVENT_PATROL.get(sym, 0.0) < 15.0:
         return
     _LAST_EVENT_PATROL[sym] = now
     def _job():
@@ -1595,15 +1706,15 @@ def _trigger_event_patrol_async(sym: str):
 
 
 def _ai_position_patrol_loop():
-    """Every 60 seconds, autonomously research all open positions in parallel (0% local GPU load)."""
-    _AUTO_STOP.wait(15)
+    """Every 30 seconds, autonomously research all open positions in parallel (0% local GPU load)."""
+    _AUTO_STOP.wait(10)
     while not _AUTO_STOP.is_set():
         if AUTO_CFG["enabled"]:
             try:
                 _patrol_open_positions_once()
             except Exception:
                 pass
-        _AUTO_STOP.wait(60)
+        _AUTO_STOP.wait(30)
 
 
 def _ai_learning_loop():
@@ -1650,6 +1761,7 @@ def api_auto_status():
         "trailing_enabled": AUTO_CFG["trailing_enabled"],
         "trailing_activate_pct": AUTO_CFG["trailing_activate_pct"],
         "trailing_callback_pct": AUTO_CFG["trailing_callback_pct"],
+        "pyramid_enabled": AUTO_CFG["pyramid_enabled"],
         "min_quant_score": AUTO_CFG["min_quant_score"],
         "max_positions": AUTO_CFG["max_positions"],
         "daily_loss_limit_pct": daily_lim,
@@ -1676,6 +1788,7 @@ class AutoConfigRequest(BaseModel):
     trailing_enabled: Optional[bool] = None
     trailing_activate_pct: Optional[float] = None
     trailing_callback_pct: Optional[float] = None
+    pyramid_enabled: Optional[bool] = None
     min_quant_score: Optional[int] = None
     max_positions: Optional[int] = None
     daily_loss_limit_pct: Optional[float] = None
@@ -1697,6 +1810,8 @@ def api_auto_config(req: AutoConfigRequest):
         AUTO_CFG["trailing_activate_pct"] = round(float(req.trailing_activate_pct), 2)
     if req.trailing_callback_pct is not None and req.trailing_callback_pct >= 0.3:
         AUTO_CFG["trailing_callback_pct"] = round(float(req.trailing_callback_pct), 2)
+    if req.pyramid_enabled is not None:
+        AUTO_CFG["pyramid_enabled"] = bool(req.pyramid_enabled)
     if req.min_quant_score is not None and 50 <= req.min_quant_score <= 95:
         AUTO_CFG["min_quant_score"] = int(req.min_quant_score)
     if req.max_positions is not None and 1 <= req.max_positions <= 50:

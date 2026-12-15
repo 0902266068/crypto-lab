@@ -213,6 +213,7 @@ def freellm_chat_json(
     model: str = "",
     timeout: float = 18.0,
     allow_local_fallback: bool = True,
+    max_tokens: int = 384,
 ) -> Tuple[Dict[str, Any] | None, str, str]:
     """Unified AI Router:
       1) Primary: FreeLLMAPI (max 2 concurrent requests, 0% GPU) with sticky-winner & 429 cooldown
@@ -265,7 +266,7 @@ def freellm_chat_json(
                         if not m:
                             last_err = f"FreeLLMAPI({use_model}) 回應無法解析"
                             continue
-                        parsed = json.loads(m.group(0))
+                        parsed = json.loads(m.group(0), strict=False)
                         _FREELM_LAST_OK["model"] = use_model
                         _FREELM_PAUSED.pop(use_model, None)
                         with _AI_ENGINE_LOCK:
@@ -294,7 +295,9 @@ def freellm_chat_json(
                 _AI_ENGINE_STATE["last_switch_ts"] = int(now)
                 _AI_ENGINE_STATE["failover_count"] = int(_AI_ENGINE_STATE.get("failover_count", 0)) + 1
             _AI_ENGINE_STATE["last_error"] = last_err
-        d_loc, err_loc, used_loc = _ollama_chat_json(prompt, LOCAL_TRADER_MODEL, timeout=45.0, cpu_safe=False)
+        d_loc, err_loc, used_loc = _ollama_chat_json(
+            prompt, LOCAL_TRADER_MODEL, timeout=55.0, cpu_safe=False, max_tokens=max_tokens
+        )
         if d_loc is not None:
             with _AI_ENGINE_LOCK:
                 _AI_ENGINE_STATE["active_backend"] = "local_gpu_ollama"
@@ -487,7 +490,7 @@ def reflect_on_trades(
     fxh_text: str = "",
 ) -> Dict[str, Any]:
     """Use LOCAL Ollama first (safe num_ctx=4096, think=False) to reflect & re-compile crypto-trader-ai:latest; falls back to FreeLLMAPI on cloud."""
-    closed = [t for t in (trades or []) if t.get("pnl") is not None][:12]
+    closed = [t for t in (trades or []) if t.get("pnl") is not None][:20]
     mem = load_ai_memory()
     if not closed and not live_headlines:
         ok, msg = sync_local_ollama_trader_model(mem)
@@ -537,12 +540,12 @@ def reflect_on_trades(
 {{"rules": ["守則1", "守則2", ...], "knowledge": ["【分類】財經知識或操作手法1", ...], "summary": "一句話總結本次複盤與學習重點(45字內)"}}"""
 
     # Unified Router: FreeLLMAPI -> RTX 3080 Serialized Safe Mode -> Auto-Recovery back to FreeLLMAPI
-    data, err, used = freellm_chat_json(prompt, "", timeout=12.0)
+    data, err, used = freellm_chat_json(prompt, "", timeout=15.0, max_tokens=1024)
     if data is not None:
         used = used if (used or "").startswith(("Local3080:", "LocalCPU:")) else f"FreeLLM:{used}"
     else:
         ol_target = model or LOCAL_TRADER_MODEL
-        data, err, used = _ollama_chat_json(prompt, ol_target, timeout=45.0)
+        data, err, used = _ollama_chat_json(prompt, ol_target, timeout=55.0, max_tokens=1024)
         if data is not None:
             used = f"Local3080:{used}"
         else:
@@ -738,15 +741,16 @@ def _ollama_chat_json(
     model: str = "",
     timeout: float = 45.0,
     cpu_safe: bool = False,
+    max_tokens: int = 384,
 ) -> Tuple[Dict[str, Any] | None, str, str]:
     """Call local Ollama /api/chat expecting a JSON answer.
-    Always serialized via _OLLAMA_CPU_LOCK with think=False & num_ctx=4096 (keeps RTX 3080 ~1.4s/call, ~7.6GB VRAM,
+    Always serialized via _OLLAMA_CPU_LOCK with think=False & num_ctx=8192 (keeps RTX 3080 ~1.4s/call,
     no concurrent burst spikes). Set cpu_safe=True to force num_gpu=0 (0% GPU fallback).
     """
     env = load_env()
     base = (env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
     use_model = (model or env.get("OLLAMA_MODEL", "") or LOCAL_TRADER_MODEL).strip()
-    opts: Dict[str, Any] = {"temperature": 0.2, "num_ctx": 8192, "num_predict": 220}
+    opts: Dict[str, Any] = {"temperature": 0.2, "num_ctx": 8192, "num_predict": max(256, int(max_tokens or 384))}
     if cpu_safe:
         opts["num_gpu"] = 0
         opts["num_thread"] = 16
@@ -779,7 +783,7 @@ def _ollama_chat_json(
                 m = re.search(r"\{.*\}", content, re.S)
                 if not m:
                     return None, f"Ollama 回應無法解析: {content[:80]}", use_model
-                return json.loads(m.group(0)), "", use_model
+                return json.loads(m.group(0), strict=False), "", use_model
     except Exception as e:
         return None, f"無法連線 Ollama ({base}): {e}", use_model
 
@@ -1180,7 +1184,7 @@ def ask_freellmapi_decision(
         }, ""
 
     # Unified FreeLLMAPI -> Auto-Failover 0%-GPU Local CPU Ollama -> Auto-Recovery back to FreeLLMAPI
-    parsed, err, used_m = freellm_chat_json(prompt, use_model, timeout=18.0, allow_local_fallback=True)
+    parsed, err, used_m = freellm_chat_json(prompt, use_model, timeout=18.0, allow_local_fallback=True, max_tokens=512)
     if parsed is None:
         return None, err or f"無法連線 FreeLLMAPI ({base_url})"
     act = str(parsed.get("action", "hold")).lower().strip()

@@ -44,14 +44,23 @@
     button.ghost { background: transparent; color: var(--muted); cursor: pointer; }
     button.ghost.active { border-color: var(--accent); color: var(--accent); }
 
-    .container { display: grid; grid-template-columns: 1fr 360px; gap: 14px; padding: 14px 20px; max-width: 1680px; margin: 0 auto; }
+    .container { display: grid; grid-template-columns: 1fr 330px; gap: 14px; padding: 14px 20px; max-width: 1920px; margin: 0 auto; }
+    .container.chart-expanded { grid-template-columns: 1fr; }
     @media (max-width: 1100px) { .container { grid-template-columns: 1fr; } }
 
     .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
     .card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
     .card-title { font-weight: 700; font-size: 14px; color: var(--text); }
 
-    #chart-wrap { height: 460px; position: relative; }
+    #chart-wrap { height: 640px; position: relative; border-radius: 8px; overflow: hidden; border: 1px solid #263449; background: #0b1220; }
+    .container.chart-expanded #chart-wrap { height: 78vh; min-height: 680px; }
+    #chart-legend {
+      position: absolute; top: 10px; left: 12px; z-index: 5; pointer-events: none;
+      background: rgba(11, 18, 32, 0.82); backdrop-filter: blur(4px);
+      border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 6px;
+      padding: 6px 10px; font-size: 13px; line-height: 1.5; color: #e2e8f0;
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    }
     #lw-chart, #tv-widget { width: 100%; height: 100%; }
     #tv-widget { display: none; }
 
@@ -133,15 +142,21 @@
           </div>
           <span class="status-bar" id="status-text">準備就緒</span>
         </div>
-        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+          <button class="ghost active" id="ma-btn" style="border-color:#eab308; color:#fde047;">均線: 開</button>
           <button class="ghost active" id="bb-btn" style="border-color:#a855f7; color:#d8b4fe;">📊 布林通道: 開</button>
-          <button class="ghost active" id="fib-btn">斐波那契: 開</button>
-          <button class="ghost active" id="smc-btn" style="border-color:#06b6d4; color:#67e8f9;">🧠 聰明錢SMC: 開</button>
+          <button class="ghost" id="fib-btn">斐波那契: 關</button>
+          <button class="ghost" id="smc-btn" style="border-color:#06b6d4; color:#67e8f9;">🧠 聰明錢SMC: 關</button>
+          <button class="ghost" id="zoom-in-btn" title="放大 K 線">🔍+</button>
+          <button class="ghost" id="zoom-out-btn" title="縮小 K 線">🔍-</button>
+          <button class="ghost" id="zoom-reset-btn" title="還原最佳視角">重置視角</button>
+          <button class="ghost" id="chart-expand-btn" style="border-color:#38bdf8; color:#7dd3fc;">⛶ 放大全寬</button>
           <button class="ghost active" id="mode-lw">量化 K 線 + 回測標記</button>
           <button class="ghost" id="mode-tv">TradingView 原生工具</button>
         </div>
       </div>
       <div id="chart-wrap">
+        <div id="chart-legend">載入行情中...</div>
         <div id="lw-chart"></div>
         <div id="tv-widget"></div>
       </div>
@@ -461,31 +476,137 @@
       };
     }
 
-    // Lightweight Charts setup
+    // Lightweight Charts setup (High-clarity TradingView-grade dark theme)
     const lwContainer = document.getElementById("lw-chart");
     const chart = LightweightCharts.createChart(lwContainer, {
-      layout: { background: { color: "#0f172a" }, textColor: "#cbd5e1" },
-      grid: { vertLines: { color: "#1e293b" }, horzLines: { color: "#1e293b" } },
-      timeScale: { timeVisible: true, secondsVisible: false },
-      rightPriceScale: { borderColor: "#334155" },
+      layout: {
+        background: { color: "#0b1220" },
+        textColor: "#e2e8f0",
+        fontSize: 13,
+        fontFamily: "'Segoe UI', 'Microsoft JhengHei', sans-serif",
+      },
+      grid: {
+        vertLines: { color: "rgba(148, 163, 184, 0.08)" },
+        horzLines: { color: "rgba(148, 163, 184, 0.08)" },
+      },
+      crosshair: {
+        mode: LightweightCharts.CrosshairMode.Normal,
+        vertLine: { color: "rgba(56, 189, 248, 0.55)", width: 1, style: LightweightCharts.LineStyle.Dashed, labelBackgroundColor: "#1e293b" },
+        horzLine: { color: "rgba(56, 189, 248, 0.55)", width: 1, style: LightweightCharts.LineStyle.Dashed, labelBackgroundColor: "#1e293b" },
+      },
+      timeScale: {
+        timeVisible: true,
+        secondsVisible: false,
+        barSpacing: 10,
+        minBarSpacing: 4,
+        rightOffset: 8,
+        borderColor: "#334155",
+      },
+      rightPriceScale: {
+        borderColor: "#334155",
+        scaleMargins: { top: 0.08, bottom: 0.22 },
+      },
     });
     const candleSeries = chart.addCandlestickSeries({
-      upColor: "#22c55e", downColor: "#ef4444", borderVisible: false,
-      wickUpColor: "#22c55e", wickDownColor: "#ef4444"
+      upColor: "#26a69a",
+      downColor: "#ef5350",
+      borderUpColor: "#26a69a",
+      borderDownColor: "#ef5350",
+      borderVisible: true,
+      wickUpColor: "#26a69a",
+      wickDownColor: "#ef5350",
     });
-    const ma7Series = chart.addLineSeries({ color: "#eab308", lineWidth: 1.5, title: "MA7" });
-    const ma25Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 1.5, title: "MA25" });
-    const bbUpperSeries = chart.addLineSeries({ color: "rgba(168,85,247,0.8)", lineWidth: 1.2, lineStyle: LightweightCharts.LineStyle.Dashed, title: "BB上軌" });
-    const bbMidSeries = chart.addLineSeries({ color: "rgba(192,132,252,0.55)", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, title: "BB中軌" });
-    const bbLowerSeries = chart.addLineSeries({ color: "rgba(168,85,247,0.8)", lineWidth: 1.2, lineStyle: LightweightCharts.LineStyle.Dashed, title: "BB下軌" });
+    const volumeSeries = chart.addHistogramSeries({
+      priceFormat: { type: "volume" },
+      priceScaleId: "",
+      scaleMargins: { top: 0.82, bottom: 0 },
+    });
+    const ma7Series = chart.addLineSeries({ color: "#facc15", lineWidth: 2, title: "MA7", priceLineVisible: false });
+    const ma25Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 2, title: "MA25", priceLineVisible: false });
+    const bbUpperSeries = chart.addLineSeries({ color: "rgba(168,85,247,0.85)", lineWidth: 1.5, lineStyle: LightweightCharts.LineStyle.Dashed, title: "BB上軌", priceLineVisible: false });
+    const bbMidSeries = chart.addLineSeries({ color: "rgba(192,132,252,0.55)", lineWidth: 1.2, lineStyle: LightweightCharts.LineStyle.Dotted, title: "BB中軌", priceLineVisible: false });
+    const bbLowerSeries = chart.addLineSeries({ color: "rgba(168,85,247,0.85)", lineWidth: 1.5, lineStyle: LightweightCharts.LineStyle.Dashed, title: "BB下軌", priceLineVisible: false });
+
+    let showMa = true;
+    let lastMaOverlays = null;
     let showBb = true;
     let lastBbOverlays = null;
     let fibLines = [];
-    let showFib = true;
+    let showFib = false;
     let lastFibData = null;
     let smcLines = [];
-    let showSmc = true;
+    let showSmc = false;
     let lastSmcData = null;
+    let lastCandles = [];
+
+    // Auto-resize chart cleanly on window resize or full-width expand
+    const chartRo = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        const { width, height } = entry.contentRect;
+        if (width > 0 && height > 0) chart.applyOptions({ width: Math.floor(width), height: Math.floor(height) });
+      }
+    });
+    chartRo.observe(lwContainer);
+
+    function fmtPx(v) {
+      if (v === undefined || v === null || isNaN(v)) return "--";
+      const n = Number(v);
+      if (n >= 1000) return n.toFixed(2);
+      if (n >= 1) return n.toFixed(4);
+      return n.toFixed(6);
+    }
+
+    function renderChartLegend(c, ma7v, ma25v, bbu, bbl) {
+      const el = document.getElementById("chart-legend");
+      if (!el || !c) return;
+      const chg = c.open ? ((c.close - c.open) / c.open * 100) : 0;
+      const cls = c.close >= c.open ? "color:#26a69a" : "color:#ef5350";
+      const volTxt = c.volume !== undefined ? `<span>量 <b style="color:#cbd5e1;">${Number(c.volume).toLocaleString("en-US", { maximumFractionDigits: 1 })}</b></span>` : "";
+      const maTxt = showMa ? `<span style="color:#facc15;">MA7 ${fmtPx(ma7v)}</span><span style="color:#38bdf8;">MA25 ${fmtPx(ma25v)}</span>` : "";
+      const bbTxt = showBb && bbu ? `<span style="color:#c084fc;">BB ${fmtPx(bbl)}~${fmtPx(bbu)}</span>` : "";
+      el.innerHTML = `
+        <b style="color:#f8fafc;">${currentSymbol}</b>
+        <span>開 <b style="${cls}">${fmtPx(c.open)}</b></span>
+        <span>高 <b style="${cls}">${fmtPx(c.high)}</b></span>
+        <span>低 <b style="${cls}">${fmtPx(c.low)}</b></span>
+        <span>收 <b style="${cls}">${fmtPx(c.close)} (${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%)</b></span>
+        ${volTxt}${maTxt}${bbTxt}
+      `;
+    }
+
+    chart.subscribeCrosshairMove(param => {
+      if (!lastCandles.length) return;
+      const c = param.time ? param.seriesData.get(candleSeries) : lastCandles[lastCandles.length - 1];
+      if (!c) return;
+      const volObj = param.time ? param.seriesData.get(volumeSeries) : null;
+      const m7 = param.time ? param.seriesData.get(ma7Series) : null;
+      const m25 = param.time ? param.seriesData.get(ma25Series) : null;
+      const bbu = param.time ? param.seriesData.get(bbUpperSeries) : null;
+      const bbl = param.time ? param.seriesData.get(bbLowerSeries) : null;
+      renderChartLegend(
+        { ...c, volume: volObj ? volObj.value : (lastCandles[lastCandles.length - 1] || {}).volume },
+        m7 ? m7.value : null, m25 ? m25.value : null, bbu ? bbu.value : null, bbl ? bbl.value : null
+      );
+    });
+
+    function focusLatestCandles(candles) {
+      if (!candles || !candles.length) return;
+      const n = candles.length;
+      const showCount = Math.min(n, 95);
+      chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - showCount), to: n + 6 });
+    }
+
+    function drawMaOverlays(overlays) {
+      if (overlays) lastMaOverlays = overlays;
+      const ov = lastMaOverlays;
+      if (!showMa || !ov) {
+        ma7Series.setData([]);
+        ma25Series.setData([]);
+        return;
+      }
+      ma7Series.setData(ov.ma7 || []);
+      ma25Series.setData(ov.ma25 || []);
+    }
 
     function drawBollingerOverlays(overlays) {
       if (overlays) lastBbOverlays = overlays;
@@ -608,12 +729,25 @@
         document.getElementById("chart-title").textContent = `${currentSymbol} (${interval})`;
         document.getElementById("status-text").textContent = `更新於 ${new Date().toLocaleTimeString("zh-TW")}`;
 
-        candleSeries.setData(data.candles);
+        lastCandles = data.candles || [];
+        candleSeries.setData(lastCandles);
+        volumeSeries.setData(lastCandles.map(c => ({
+          time: c.time,
+          value: Number(c.volume || 0),
+          color: c.close >= c.open ? "rgba(38, 166, 154, 0.38)" : "rgba(239, 83, 80, 0.38)",
+        })));
         candleSeries.setMarkers([]);
-        ma7Series.setData(data.overlays.ma7);
-        ma25Series.setData(data.overlays.ma25);
+        drawMaOverlays(data.overlays);
         drawBollingerOverlays(data.overlays);
-        chart.timeScale().fitContent();
+        focusLatestCandles(lastCandles);
+        if (lastCandles.length) {
+          const lc = lastCandles[lastCandles.length - 1];
+          const lm7 = (data.overlays.ma7 || []).slice(-1)[0];
+          const lm25 = (data.overlays.ma25 || []).slice(-1)[0];
+          const lbbu = (data.overlays.bb_upper || []).slice(-1)[0];
+          const lbbl = (data.overlays.bb_lower || []).slice(-1)[0];
+          renderChartLegend(lc, lm7 ? lm7.value : null, lm25 ? lm25.value : null, lbbu ? lbbu.value : null, lbbl ? lbbl.value : null);
+        }
 
         const s = data.summary;
         currentPrice = s.price;
@@ -946,6 +1080,12 @@
       renderPaper(await res.json());
     });
 
+    document.getElementById("ma-btn").addEventListener("click", (e) => {
+      showMa = !showMa;
+      e.target.textContent = showMa ? "均線: 開" : "均線: 關";
+      e.target.classList.toggle("active", showMa);
+      drawMaOverlays();
+    });
     document.getElementById("bb-btn").addEventListener("click", (e) => {
       showBb = !showBb;
       e.target.textContent = showBb ? "📊 布林通道: 開" : "📊 布林通道: 關";
@@ -963,6 +1103,27 @@
       e.target.textContent = showSmc ? "🧠 聰明錢SMC: 開" : "🧠 聰明錢SMC: 關";
       e.target.classList.toggle("active", showSmc);
       drawSmcLines(lastSmcData);
+    });
+    document.getElementById("zoom-in-btn").addEventListener("click", () => {
+      const r = chart.timeScale().getVisibleLogicalRange();
+      if (!r) return;
+      const span = Math.max(20, (r.to - r.from) * 0.7);
+      chart.timeScale().setVisibleLogicalRange({ from: r.to - span, to: r.to });
+    });
+    document.getElementById("zoom-out-btn").addEventListener("click", () => {
+      const r = chart.timeScale().getVisibleLogicalRange();
+      if (!r) return;
+      const span = Math.min(Math.max(lastCandles.length, 300), (r.to - r.from) * 1.4);
+      chart.timeScale().setVisibleLogicalRange({ from: r.to - span, to: r.to });
+    });
+    document.getElementById("zoom-reset-btn").addEventListener("click", () => {
+      focusLatestCandles(lastCandles);
+    });
+    document.getElementById("chart-expand-btn").addEventListener("click", (e) => {
+      const ct = document.querySelector(".container");
+      const expanded = ct.classList.toggle("chart-expanded");
+      e.target.textContent = expanded ? "🗗 還原雙欄" : "⛶ 放大全寬";
+      e.target.classList.toggle("active", expanded);
     });
 
     document.getElementById("mode-lw").addEventListener("click", () => {

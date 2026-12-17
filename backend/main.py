@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Optional
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -13,6 +13,7 @@ import pandas as pd
 from backend.market_data import fetch_ohlcv, get_symbols, to_tradingview_symbol
 from backend.analysis import compute_indicators, build_analysis_summary, run_backtest, learn_fibonacci_stats, detect_trend
 from backend.paper_trader import load_state, reset_account, execute_paper_trade, update_trade_note, update_position_meta, TRADE_LOCK
+from backend import pionex_client
 from backend.llm_trader import (
     fetch_market_news, ask_freellmapi_decision, evaluate_news_credibility_fallback,
     ask_ollama_gate, load_ai_memory, reflect_on_trades, reflect_and_learn_async,
@@ -1250,6 +1251,13 @@ def _apply_scan(req: ScanAllRequest, rows):
                 init_tp = round(q_tp_px or fib_236 or (price * 1.05), 10)
                 state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
                 actions_taken.append(f"做多 {sym} @ {price} (${buy_amt:.0f})")
+                if r["market"] == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
+                    try:
+                        ok_px, msg_px = pionex_client.mirror_trade_to_pionex(sym, "buy", price, sl_price=init_sl)
+                        if ok_px:
+                            actions_taken.append(msg_px)
+                    except Exception:
+                        pass
         elif req.auto_execute and action == "short" and state["cash"] >= 200.0:
             short_amt = _calc_dynamic_order_amt(state, stop_px, price, q_risk_pct, True)
             if short_amt >= 200.0:
@@ -1263,6 +1271,13 @@ def _apply_scan(req: ScanAllRequest, rows):
                 init_tp = round(q_tp_px or fb_236 or (price * 0.95), 10)
                 state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
                 actions_taken.append(f"做空 {sym} @ {price} (${short_amt:.0f})")
+                if r["market"] == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
+                    try:
+                        ok_px, msg_px = pionex_client.mirror_trade_to_pionex(sym, "short", price, sl_price=init_sl)
+                        if ok_px:
+                            actions_taken.append(msg_px)
+                    except Exception:
+                        pass
         elif req.auto_execute and action == "sell" and pos and pos_side == "long":
             state = execute_paper_trade(
                 market=r["market"], symbol=sym, side="sell", price=price,
@@ -1270,6 +1285,13 @@ def _apply_scan(req: ScanAllRequest, rows):
                 note=f"[AI斐波平多] {reason}",
             )
             actions_taken.append(f"平多 {sym} @ {price}")
+            if r["market"] == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
+                try:
+                    ok_px, msg_px = pionex_client.mirror_trade_to_pionex(sym, "sell", price)
+                    if ok_px:
+                        actions_taken.append(msg_px)
+                except Exception:
+                    pass
             reflect_and_learn_async(
                 state.get("trades", []),
                 AUTO_CFG.get("ollama_model") or "qwen3.5:9b",
@@ -1283,6 +1305,13 @@ def _apply_scan(req: ScanAllRequest, rows):
                 note=f"[AI斐波平空] {reason}",
             )
             actions_taken.append(f"平空 {sym} @ {price}")
+            if r["market"] == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
+                try:
+                    ok_px, msg_px = pionex_client.mirror_trade_to_pionex(sym, "cover", price)
+                    if ok_px:
+                        actions_taken.append(msg_px)
+                except Exception:
+                    pass
             reflect_and_learn_async(
                 state.get("trades", []),
                 AUTO_CFG.get("ollama_model") or "qwen3.5:9b",
@@ -1705,6 +1734,11 @@ def _patrol_single_position(sym: str, pos: Dict[str, Any], state: Dict[str, Any]
                         note=f"[AI自主巡檢{lbl}] {thought}",
                     )
                     act_txt = f"AI自主{lbl} {sym} @ {price}（{thought}）"
+                    if mkt == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
+                        try:
+                            pionex_client.mirror_trade_to_pionex(sym, close_side, price)
+                        except Exception:
+                            pass
                     reflect_and_learn_async(
                         cur_st.get("trades", []),
                         AUTO_CFG.get("ollama_model") or "crypto-trader-ai:latest",
@@ -1949,3 +1983,52 @@ def api_ai_reflect_now():
         live_headlines=LIVE_NEWS_STATE.get("headlines"),
         fxh_text=LIVE_NEWS_STATE.get("fxh", ""),
     )
+
+
+def _require_localhost(request: Request) -> None:
+    host = (request.client.host if request.client else "") or ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(status_code=403, detail="資安限制：派網實盤 API 僅允許本機 (127.0.0.1) 存取")
+
+
+class PionexConfigRequest(BaseModel):
+    live_enabled: Optional[bool] = None
+    confirm: str = ""
+    order_usdt: Optional[float] = None
+    max_positions: Optional[int] = None
+    leverage: Optional[int] = None
+    daily_loss_limit_usdt: Optional[float] = None
+    place_native_sl: Optional[bool] = None
+
+
+@app.get("/api/pionex/status")
+def api_pionex_status(request: Request):
+    _require_localhost(request)
+    return pionex_client.get_status()
+
+
+@app.post("/api/pionex/test")
+def api_pionex_test(request: Request):
+    _require_localhost(request)
+    res = pionex_client.test_connection_and_balances()
+    pos, pos_err = pionex_client.get_open_futures_positions() if res.get("ok") else ([], "")
+    res["futures_positions"] = pos
+    res["positions_error"] = pos_err
+    return res
+
+
+@app.post("/api/pionex/config")
+def api_pionex_config(req: PionexConfigRequest, request: Request):
+    _require_localhost(request)
+    st, err = pionex_client.update_config(
+        live_enabled=req.live_enabled,
+        confirm=req.confirm,
+        order_usdt=req.order_usdt,
+        max_positions=req.max_positions,
+        leverage=req.leverage,
+        daily_loss_limit_usdt=req.daily_loss_limit_usdt,
+        place_native_sl=req.place_native_sl,
+    )
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    return st

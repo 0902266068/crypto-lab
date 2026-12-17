@@ -41,14 +41,18 @@ _SYM_LOCK = threading.Lock()
 _SYM_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
 
 _CFG_LOCK = threading.Lock()
+_ACTIVE_SL_TRIGGERS: Dict[str, Dict[str, Any]] = {}  # perp_sym -> {"triggerId": str, "last_sl": float, "last_ts": float}
+_MAJOR_PERPS = {"BTC_USDT_PERP", "ETH_USDT_PERP", "SOL_USDT_PERP", "BNB_USDT_PERP", "XRP_USDT_PERP"}
+
 PIONEX_CFG: Dict[str, Any] = {
     "live_enabled": False,          # ALWAYS starts False (read-only) on boot!
-    "order_usdt": 15.0,             # Recommended for 1,800 TWD (~55 USDT): 15 USDT/order
+    "order_usdt": 15.0,             # Recommended for 1,800 TWD (~60 USDT): 15 USDT margin/order
     "max_order_usdt": 20.0,         # Hard single-order ceiling (cannot exceed 50 USDT)
-    "max_positions": 2,             # Max 2 open positions (30 USDT used, ~25 USDT cushion)
-    "leverage": 1,                  # 1x isolated (hard max 2x)
+    "max_positions": 2,             # Max 2 open positions (30 USDT margin used, ~30 USDT cushion)
+    "auto_leverage": True,          # AI auto-selects 1x/2x/3x by ATR volatility & signal grade
+    "leverage": 2,                  # Manual fallback leverage (hard ceiling 3x)
     "daily_loss_limit_usdt": -3.5,  # Stop opening new live orders if daily PnL <= -3.5 USDT
-    "place_native_sl": True,        # Attach exchange-side Trigger SL on every live open
+    "place_native_sl": True,        # Attach & auto-trail exchange-side Trigger SL (locks breakeven!)
     "auth_verified": False,
     "last_error": "",
     "last_balance_usdt": None,
@@ -56,6 +60,23 @@ PIONEX_CFG: Dict[str, Any] = {
     "daily_realized_pnl_usdt": 0.0,
     "daily_pnl_date": "",
 }
+
+
+def choose_optimal_leverage(perp_sym: str, quant_score: Optional[int] = None, atr_pct: Optional[float] = None) -> Tuple[int, str]:
+    """Wall Street Volatility-Adaptive Auto-Leverage (Capital Preservation First, Hard Cap 3x):
+      - 3x Isolated: Major liquid coin (BTC/ETH/SOL/BNB/XRP) + calm volatility (ATR% <= 2.4%) + SS-Grade (>=90)
+                     (SL -3.5% = -1.58 USDT risk on 15 USDT margin; liquidation ~30% away = 8.5x safety buffer)
+      - 2x Isolated: Quality coin (ATR% <= 3.8%) + S+/SS-Grade (>=82)
+                     (SL -3.5% = -1.05 USDT risk on 15 USDT margin; liquidation ~45% away)
+      - 1x Isolated: High-volatility altcoin (ATR% > 3.8%) or score < 82 (zero liquidation risk, -0.53 USDT risk)
+    """
+    sc = int(quant_score or 80)
+    vol = float(atr_pct) if (atr_pct is not None and atr_pct > 0) else 3.0
+    if perp_sym in _MAJOR_PERPS and vol <= 2.4 and sc >= 90:
+        return 3, f"主流低波({vol:.1f}%)＋SS級({sc}分)→3x"
+    if vol <= 3.8 and sc >= 82:
+        return 2, f"中波({vol:.1f}%)＋高共振({sc}分)→2x"
+    return 1, f"高波保護({vol:.1f}%/{sc}分)→1x"
 
 
 def _load_env() -> Dict[str, str]:
@@ -156,6 +177,8 @@ def _request(
                 r = client.get(url, headers=headers)
             elif method.upper() == "POST":
                 r = client.post(url, headers=headers, content=body_str.encode("utf-8"))
+            elif method.upper() == "PUT":
+                r = client.put(url, headers=headers, content=body_str.encode("utf-8"))
             elif method.upper() == "DELETE":
                 r = client.delete(url, headers=headers, content=body_str.encode("utf-8"))
             else:
@@ -225,6 +248,7 @@ def get_status() -> Dict[str, Any]:
         "order_usdt": cfg["order_usdt"],
         "max_order_usdt": cfg["max_order_usdt"],
         "max_positions": cfg["max_positions"],
+        "auto_leverage": bool(cfg.get("auto_leverage", True)),
         "leverage": cfg["leverage"],
         "daily_loss_limit_usdt": cfg["daily_loss_limit_usdt"],
         "place_native_sl": cfg["place_native_sl"],
@@ -241,6 +265,7 @@ def update_config(
     confirm: str = "",
     order_usdt: Optional[float] = None,
     max_positions: Optional[int] = None,
+    auto_leverage: Optional[bool] = None,
     leverage: Optional[int] = None,
     daily_loss_limit_usdt: Optional[float] = None,
     place_native_sl: Optional[bool] = None,
@@ -252,8 +277,10 @@ def update_config(
             PIONEX_CFG["max_order_usdt"] = max(PIONEX_CFG["order_usdt"], min(50.0, PIONEX_CFG["order_usdt"] * 1.35))
         if max_positions is not None:
             PIONEX_CFG["max_positions"] = max(1, min(5, int(max_positions)))
+        if auto_leverage is not None:
+            PIONEX_CFG["auto_leverage"] = bool(auto_leverage)
         if leverage is not None:
-            PIONEX_CFG["leverage"] = max(1, min(2, int(leverage)))
+            PIONEX_CFG["leverage"] = max(1, min(3, int(leverage)))
         if daily_loss_limit_usdt is not None:
             val = float(daily_loss_limit_usdt)
             PIONEX_CFG["daily_loss_limit_usdt"] = round(min(-1.0, max(-50.0, -abs(val))), 2)
@@ -362,11 +389,50 @@ def _floor_precision(val: float, prec: int) -> str:
     return f"{floored:.{max(0, prec)}f}"
 
 
+def set_futures_leverage(perp_sym: str, leverage: int) -> Tuple[bool, str]:
+    """Set isolated leverage on Pionex futures symbol (hard-capped 1x~3x)."""
+    lev = max(1, min(3, int(leverage)))
+    res, err = _request("POST", "/uapi/v1/account/leverage", body={"symbol": perp_sym, "leverage": lev}, auth=True)
+    _audit("SET_LEVERAGE", {"symbol": perp_sym, "leverage": lev, "ok": not err, "err": err})
+    return (not err), err
+
+
+def sync_pionex_trailing_sl(binance_symbol: str, new_sl_price: float) -> Tuple[bool, str]:
+    """Move Pionex exchange-side Trigger SL up/down to lock breakeven & trail profit automatically."""
+    if not PIONEX_CFG.get("live_enabled") or not PIONEX_CFG.get("place_native_sl"):
+        return False, "inactive"
+    perp_sym = to_pionex_perp_symbol(binance_symbol)
+    rec = _ACTIVE_SL_TRIGGERS.get(perp_sym)
+    if not rec or not rec.get("triggerId") or not new_sl_price or new_sl_price <= 0:
+        return False, "no_trigger"
+    now = time.time()
+    if now - float(rec.get("last_ts") or 0) < 10.0:
+        return False, "throttled"
+    if abs(new_sl_price - float(rec.get("last_sl") or 0)) / max(new_sl_price, 1e-12) < 0.002:
+        return False, "unchanged"
+    meta = get_perp_symbols().get(perp_sym)
+    if not meta:
+        return False, "no_meta"
+    sl_str = _floor_precision(new_sl_price, meta["quote_precision"])
+    _, err = _request(
+        "PUT", "/uapi/v1/trade/modifyTrigger",
+        body={"symbol": perp_sym, "triggerId": str(rec["triggerId"]), "triggerPrice": sl_str},
+        auth=True,
+    )
+    if not err:
+        rec["last_sl"] = new_sl_price
+        rec["last_ts"] = now
+    _audit("LIVE_SL_TRAIL", {"symbol": perp_sym, "triggerId": rec["triggerId"], "new_sl": sl_str, "ok": not err, "err": err})
+    return (not err), err
+
+
 def mirror_trade_to_pionex(
     binance_symbol: str,
     action: str,  # "buy" | "short" | "sell" | "cover"
     price: float,
     sl_price: Optional[float] = None,
+    quant_score: Optional[int] = None,
+    atr_pct: Optional[float] = None,
 ) -> Tuple[bool, str]:
     """Optional guarded live execution mirror on Pionex Perpetual Futures.
     Only fires if PIONEX_CFG['live_enabled'] is explicitly True and ALL safety locks pass.
@@ -382,7 +448,8 @@ def mirror_trade_to_pionex(
             return False, f"觸發派網單日虧損熔斷 ({PIONEX_CFG['daily_realized_pnl_usdt']:.2f} <= {PIONEX_CFG['daily_loss_limit_usdt']:.2f} USDT)"
         order_usdt = min(float(PIONEX_CFG["order_usdt"]), float(PIONEX_CFG["max_order_usdt"]), 50.0)
         max_pos = int(PIONEX_CFG["max_positions"])
-        lev = int(PIONEX_CFG["leverage"])
+        auto_lev = bool(PIONEX_CFG.get("auto_leverage", True))
+        manual_lev = max(1, min(3, int(PIONEX_CFG["leverage"])))
         place_sl = bool(PIONEX_CFG["place_native_sl"])
 
     perp_sym = to_pionex_perp_symbol(binance_symbol)
@@ -399,6 +466,12 @@ def mirror_trade_to_pionex(
             return False, f"已達派網最大持倉上限 ({len(open_pos)}/{max_pos})"
         if any(str(p.get("symbol") or "").upper() == perp_sym for p in open_pos):
             return False, f"派網已持有 {perp_sym}，避免重複開倉"
+
+        if auto_lev:
+            lev, lev_note = choose_optimal_leverage(perp_sym, quant_score, atr_pct)
+        else:
+            lev, lev_note = manual_lev, f"手動{manual_lev}x"
+        set_futures_leverage(perp_sym, lev)
 
         notional = order_usdt * lev
         qty_raw = notional / price if price > 0 else 0.0
@@ -420,24 +493,28 @@ def mirror_trade_to_pionex(
             "reduceOnly": False,
         }
         res, err = _request("POST", "/uapi/v1/trade/order", body=order_body, auth=True)
-        _audit("LIVE_OPEN", {"symbol": perp_sym, "side": side, "size": size_str, "notional": notional, "ok": not err, "err": err})
+        _audit("LIVE_OPEN", {"symbol": perp_sym, "side": side, "size": size_str, "lev": lev, "notional": notional, "ok": not err, "err": err})
         if err:
             return False, f"派網開倉失敗: {err}"
 
         # Attach exchange-native Trigger Stop-Loss so position is protected even if PC loses power/network
         if place_sl and sl_price and sl_price > 0:
             sl_side = "SELL" if action == "buy" else "BUY"
+            sl_str = _floor_precision(sl_price, meta["quote_precision"])
             sl_body = {
                 "symbol": perp_sym,
                 "side": sl_side,
                 "type": "MARKET_QTY",
                 "size": size_str,
-                "triggerPrice": _floor_precision(sl_price, meta["quote_precision"]),
+                "triggerPrice": sl_str,
                 "reduceOnly": True,
             }
-            _, sl_err = _request("POST", "/uapi/v1/trade/trigger", body=sl_body, auth=True)
-            _audit("LIVE_SL_ATTACH", {"symbol": perp_sym, "sl": sl_body["triggerPrice"], "ok": not sl_err, "err": sl_err})
-        return True, f"派網實盤已{('做多' if action=='buy' else '做空')} {perp_sym} x {size_str} (~{notional:.1f} USDT)"
+            sl_res, sl_err = _request("POST", "/uapi/v1/trade/trigger", body=sl_body, auth=True)
+            trig_id = ((sl_res or {}).get("data") or {}).get("triggerId") if isinstance(sl_res, dict) else None
+            if trig_id:
+                _ACTIVE_SL_TRIGGERS[perp_sym] = {"triggerId": str(trig_id), "last_sl": sl_price, "last_ts": time.time()}
+            _audit("LIVE_SL_ATTACH", {"symbol": perp_sym, "sl": sl_str, "triggerId": trig_id, "ok": not sl_err, "err": sl_err})
+        return True, f"派網實盤已{('做多' if action=='buy' else '做空')} {perp_sym} x {size_str} ({lev_note} / ~{notional:.1f} USDT)"
 
     elif action in ("sell", "cover"):
         open_pos, pos_err = get_open_futures_positions()
@@ -445,6 +522,7 @@ def mirror_trade_to_pionex(
             return False, f"查詢派網持倉失敗: {pos_err}"
         target = next((p for p in open_pos if str(p.get("symbol") or "").upper() == perp_sym), None)
         if not target:
+            _ACTIVE_SL_TRIGGERS.pop(perp_sym, None)
             return False, f"派網無 {perp_sym} 持倉"
         pos_qty = abs(float(target.get("size") or target.get("positionAmt") or 0))
         if pos_qty <= 0:
@@ -462,6 +540,10 @@ def mirror_trade_to_pionex(
         _audit("LIVE_CLOSE", {"symbol": perp_sym, "side": close_side, "size": size_str, "ok": not err, "err": err})
         if err:
             return False, f"派網平倉失敗: {err}"
+        # Cancel leftover native SL trigger cleanly after manual/AI close
+        rec = _ACTIVE_SL_TRIGGERS.pop(perp_sym, None)
+        if rec and rec.get("triggerId"):
+            _request("DELETE", "/uapi/v1/trade/trigger", body={"symbol": perp_sym, "triggerId": str(rec["triggerId"])}, auth=True)
         return True, f"派網實盤已平倉 {perp_sym} x {size_str}"
 
     return False, f"不支援的動作: {action}"

@@ -1253,7 +1253,10 @@ def _apply_scan(req: ScanAllRequest, rows):
                 actions_taken.append(f"做多 {sym} @ {price} (${buy_amt:.0f})")
                 if r["market"] == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
                     try:
-                        ok_px, msg_px = pionex_client.mirror_trade_to_pionex(sym, "buy", price, sl_price=init_sl)
+                        ok_px, msg_px = pionex_client.mirror_trade_to_pionex(
+                            sym, "buy", price, sl_price=init_sl,
+                            quant_score=r.get("quant_score"), atr_pct=r.get("atr_pct"),
+                        )
                         if ok_px:
                             actions_taken.append(msg_px)
                     except Exception:
@@ -1273,7 +1276,10 @@ def _apply_scan(req: ScanAllRequest, rows):
                 actions_taken.append(f"做空 {sym} @ {price} (${short_amt:.0f})")
                 if r["market"] == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
                     try:
-                        ok_px, msg_px = pionex_client.mirror_trade_to_pionex(sym, "short", price, sl_price=init_sl)
+                        ok_px, msg_px = pionex_client.mirror_trade_to_pionex(
+                            sym, "short", price, sl_price=init_sl,
+                            quant_score=r.get("quant_score"), atr_pct=r.get("atr_pct"),
+                        )
                         if ok_px:
                             actions_taken.append(msg_px)
                     except Exception:
@@ -1501,6 +1507,12 @@ def _handle_ws_tick(sym: str, price: float):
                 trailing_active=tr["trailing_active"],
                 locked_pnl_pct=tr["locked_pnl_pct"],
             )
+            if tr["trailing_active"] and new_sl and pionex_client.PIONEX_CFG.get("live_enabled"):
+                threading.Thread(
+                    target=pionex_client.sync_pionex_trailing_sl,
+                    args=(sym, new_sl),
+                    daemon=True,
+                ).start()
 
         # 3. Sub-second Professional Pyramiding (滾倉加碼) when profit hits +2.0% / +4.2%
         if not should_trigger and AUTO_CFG.get("pyramid_enabled", True) and pnl_pct >= 2.0 and int(pos.get("pyramid_count") or 0) < 2:
@@ -1996,6 +2008,7 @@ class PionexConfigRequest(BaseModel):
     confirm: str = ""
     order_usdt: Optional[float] = None
     max_positions: Optional[int] = None
+    auto_leverage: Optional[bool] = None
     leverage: Optional[int] = None
     daily_loss_limit_usdt: Optional[float] = None
     place_native_sl: Optional[bool] = None
@@ -2025,6 +2038,7 @@ def api_pionex_config(req: PionexConfigRequest, request: Request):
         confirm=req.confirm,
         order_usdt=req.order_usdt,
         max_positions=req.max_positions,
+        auto_leverage=req.auto_leverage,
         leverage=req.leverage,
         daily_loss_limit_usdt=req.daily_loss_limit_usdt,
         place_native_sl=req.place_native_sl,

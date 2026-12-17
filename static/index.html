@@ -373,10 +373,12 @@
       <div class="form-row" style="align-items:center; margin-bottom:8px;">
         <div class="field"><label>單筆保證金 (USDT)</label><input id="px-order-usdt" type="number" min="5" max="50" step="1" value="15" style="width:92px;" /></div>
         <div class="field"><label>最大持倉檔數</label><input id="px-max-pos" type="number" min="1" max="5" value="2" style="width:76px;" /></div>
-        <div class="field"><label>槓桿上限 (逐倉)</label>
-          <select id="px-lev" style="width:82px;">
-            <option value="1" selected>1x 最穩</option>
-            <option value="2">2x 小額</option>
+        <div class="field"><label>槓桿模式 (逐倉)</label>
+          <select id="px-lev" style="width:168px;">
+            <option value="auto" selected>🤖 AI自動控管 (1x~3x保本)</option>
+            <option value="1">手動 1x 最穩</option>
+            <option value="2">手動 2x 平衡</option>
+            <option value="3">手動 3x 上限</option>
           </select>
         </div>
         <div class="field"><label>單日熔斷 (USDT)</label><input id="px-loss-lim" type="number" min="-50" max="-1" step="0.5" value="-3.5" style="width:90px;" /></div>
@@ -1560,7 +1562,8 @@
       const badge = document.getElementById("px-badge");
       const btn = document.getElementById("px-live-btn");
       if (st.live_enabled) {
-        badge.textContent = `🔴 派網實盤跟單運行中 (${st.order_usdt} USDT / ${st.leverage}x)`;
+        const levTxt = st.auto_leverage ? "AI自動1x~3x" : `${st.leverage}x`;
+        badge.textContent = `🔴 派網實盤跟單運行中 (${st.order_usdt} USDT / ${levTxt})`;
         badge.style.background = "rgba(239,68,68,0.28)";
         badge.style.color = "#fca5a5";
         btn.textContent = "⏹ 立即關閉派網實盤";
@@ -1582,7 +1585,7 @@
       }
       if (st.order_usdt) document.getElementById("px-order-usdt").value = st.order_usdt;
       if (st.max_positions) document.getElementById("px-max-pos").value = st.max_positions;
-      if (st.leverage) document.getElementById("px-lev").value = String(st.leverage);
+      document.getElementById("px-lev").value = st.auto_leverage ? "auto" : String(st.leverage || 2);
       if (st.daily_loss_limit_usdt) document.getElementById("px-loss-lim").value = st.daily_loss_limit_usdt;
       document.getElementById("px-native-sl").checked = st.place_native_sl !== false;
     }
@@ -1609,12 +1612,15 @@
       } catch (e) { info.textContent = `❌ 測試錯誤: ${e.message}`; }
     });
     document.getElementById("px-save-btn").addEventListener("click", async () => {
+      const levVal = document.getElementById("px-lev").value;
+      const isAutoLev = (levVal === "auto");
       const res = await fetch("/api/pionex/config", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           order_usdt: parseFloat(document.getElementById("px-order-usdt").value) || 15,
           max_positions: parseInt(document.getElementById("px-max-pos").value, 10) || 2,
-          leverage: parseInt(document.getElementById("px-lev").value, 10) || 1,
+          auto_leverage: isAutoLev,
+          leverage: isAutoLev ? 2 : (parseInt(levVal, 10) || 2),
           daily_loss_limit_usdt: parseFloat(document.getElementById("px-loss-lim").value) || -3.5,
           place_native_sl: document.getElementById("px-native-sl").checked,
         })
@@ -1622,7 +1628,8 @@
       const d = await res.json();
       if (!res.ok) { alert(d.detail || "儲存失敗"); return; }
       renderPionexStatus(d);
-      document.getElementById("px-info").textContent = `✅ 已更新派網風控上限：單筆 ${d.order_usdt} USDT｜最多 ${d.max_positions} 檔｜${d.leverage}x 逐倉｜單日熔斷 ${d.daily_loss_limit_usdt} USDT。`;
+      const levTxt = d.auto_leverage ? "🤖 AI自動(1x~3x)" : `${d.leverage}x`;
+      document.getElementById("px-info").textContent = `✅ 已更新派網風控上限：單筆 ${d.order_usdt} USDT｜最多 ${d.max_positions} 檔｜${levTxt} 逐倉｜單日熔斷 ${d.daily_loss_limit_usdt} USDT。`;
     });
     document.getElementById("px-live-btn").addEventListener("click", async () => {
       const turnOn = !_pxLive;

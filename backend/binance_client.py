@@ -16,6 +16,7 @@ Security & Risk Controls (tailored for micro real-money accounts like 1,800 TWD 
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -31,6 +32,7 @@ from urllib.parse import urlencode
 import httpx
 
 BASE_URL = "https://fapi.binance.com"
+FSTREAM_WS_URL = "wss://fstream.binance.com/ws"
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 AUDIT_LOG = Path(__file__).resolve().parent.parent / "data" / "binance_audit.log"
 
@@ -45,6 +47,23 @@ _CFG_LOCK = threading.Lock()
 _ACTIVE_SL_ORDERS: Dict[str, Dict[str, Any]] = {}  # sym -> {"orderId": int, "last_sl": float, "last_ts": float, "side": str}
 _LAST_TEST_AUDIT_TS = 0.0
 _MAJOR_PERPS = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"}
+
+_SNAP_LOCK = threading.Lock()
+_LIVE_SNAPSHOT: Dict[str, Any] = {
+    "ok": False,
+    "stream_connected": False,
+    "sync_mode": "init",
+    "last_event_ms": 0,
+    "last_event_type": "",
+    "futures_usdt": None,
+    "futures_wallet_usdt": None,
+    "futures_upnl": 0.0,
+    "positions_map": {},
+    "error": "",
+    "positions_error": "",
+}
+_STREAM_STARTED = False
+_STREAM_LOCK = threading.Lock()
 
 BINANCE_CFG: Dict[str, Any] = {
     "live_enabled": False,          # ALWAYS starts False (read-only) on boot!
@@ -374,17 +393,202 @@ def test_connection_and_balances() -> Dict[str, Any]:
         _LAST_TEST_AUDIT_TS = now
         _audit("READONLY_TEST", {"ok": ok, "avail_usdt": avail_usdt, "wallet_usdt": wallet_usdt, "open_pos": len(positions), "err": "" if ok else acc_err})
 
+    with _SNAP_LOCK:
+        _LIVE_SNAPSHOT["ok"] = ok
+        _LIVE_SNAPSHOT["error"] = "" if ok else acc_err
+        _LIVE_SNAPSHOT["positions_error"] = pos_err
+        _LIVE_SNAPSHOT["futures_usdt"] = round(avail_usdt, 4) if avail_usdt is not None else None
+        _LIVE_SNAPSHOT["futures_wallet_usdt"] = round(wallet_usdt, 4) if wallet_usdt is not None else None
+        _LIVE_SNAPSHOT["futures_upnl"] = round(total_upnl, 4)
+        _LIVE_SNAPSHOT["positions_map"] = {p["symbol"]: p for p in positions}
+        _LIVE_SNAPSHOT["last_event_ms"] = int(time.time() * 1000)
+        _LIVE_SNAPSHOT["last_event_type"] = "REST_SYNC"
+        if not _LIVE_SNAPSHOT["stream_connected"]:
+            _LIVE_SNAPSHOT["sync_mode"] = "rest"
+
+    if ok:
+        ensure_user_stream_started()
+
+    return get_live_snapshot()
+
+
+def get_live_snapshot() -> Dict[str, Any]:
+    """Zero-weight millisecond RAM read of latest Binance Futures account & positions."""
+    with _SNAP_LOCK:
+        snap = dict(_LIVE_SNAPSHOT)
+        pos_list = list((_LIVE_SNAPSHOT.get("positions_map") or {}).values())
     return {
-        "ok": ok,
-        "error": "" if ok else acc_err,
-        "futures_usdt": round(avail_usdt, 4) if avail_usdt is not None else None,
-        "futures_wallet_usdt": round(wallet_usdt, 4) if wallet_usdt is not None else None,
-        "futures_upnl": round(total_upnl, 4),
-        "futures_positions": positions,
-        "positions_error": pos_err,
-        "perp_symbols_count": len(perp_syms),
+        "ok": snap["ok"],
+        "error": snap["error"],
+        "stream_connected": snap["stream_connected"],
+        "sync_mode": snap["sync_mode"],
+        "last_event_ms": snap["last_event_ms"],
+        "last_event_type": snap["last_event_type"],
+        "futures_usdt": snap["futures_usdt"],
+        "futures_wallet_usdt": snap["futures_wallet_usdt"],
+        "futures_upnl": snap["futures_upnl"],
+        "futures_positions": pos_list,
+        "positions_error": snap["positions_error"],
+        "perp_symbols_count": len(_SYM_CACHE.get("map") or {}),
         "status": get_status(),
     }
+
+
+def _create_listen_key() -> Tuple[Optional[str], str]:
+    api_key, _ = _get_credentials()
+    if not api_key:
+        return None, "missing_key"
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            r = client.post(f"{BASE_URL}/fapi/v1/listenKey", headers={"X-MBX-APIKEY": api_key})
+        if r.status_code >= 400:
+            return None, f"HTTP {r.status_code}: {r.text[:120]}"
+        return (r.json() or {}).get("listenKey"), ""
+    except Exception as e:
+        return None, str(e)[:120]
+
+
+def _keepalive_listen_key() -> None:
+    api_key, _ = _get_credentials()
+    if not api_key:
+        return
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            client.put(f"{BASE_URL}/fapi/v1/listenKey", headers={"X-MBX-APIKEY": api_key})
+    except Exception:
+        pass
+
+
+def _apply_user_stream_event(msg: Dict[str, Any]) -> None:
+    """Apply Binance Futures User Data Stream push (ACCOUNT_UPDATE / ORDER_TRADE_UPDATE) in <1ms."""
+    ev = str(msg.get("e") or "")
+    now_ms = int(msg.get("E") or int(time.time() * 1000))
+    if ev == "ACCOUNT_UPDATE":
+        a = msg.get("a") or {}
+        with _SNAP_LOCK:
+            for b in (a.get("B") or []):
+                if str(b.get("a") or "").upper() == "USDT":
+                    wb = float(b.get("wb") or 0)
+                    cw = float(b.get("cw") or wb)
+                    _LIVE_SNAPSHOT["futures_wallet_usdt"] = round(wb, 4)
+                    if _LIVE_SNAPSHOT["futures_usdt"] is None:
+                        _LIVE_SNAPSHOT["futures_usdt"] = round(cw, 4)
+            pmap = _LIVE_SNAPSHOT["positions_map"]
+            for p in (a.get("P") or []):
+                sym = str(p.get("s") or "").upper()
+                if not sym:
+                    continue
+                amt = float(p.get("pa") or 0)
+                if abs(amt) <= 0:
+                    pmap.pop(sym, None)
+                else:
+                    prev = pmap.get(sym) or {}
+                    ep = float(p.get("ep") or prev.get("entryPrice") or 0)
+                    up = float(p.get("up") or 0)
+                    iw = float(p.get("iw") or prev.get("isolatedMargin") or 0)
+                    pmap[sym] = {
+                        "symbol": sym,
+                        "side": "LONG" if amt > 0 else "SHORT",
+                        "size": abs(amt),
+                        "positionAmt": amt,
+                        "leverage": int(prev.get("leverage") or 1),
+                        "marginType": str(p.get("mt") or prev.get("marginType") or "isolated").lower(),
+                        "entryPrice": ep,
+                        "markPrice": float(prev.get("markPrice") or ep),
+                        "unRealizedProfit": up,
+                        "liquidationPrice": float(prev.get("liquidationPrice") or 0),
+                        "isolatedMargin": iw,
+                        "notional": abs(amt * ep),
+                    }
+            _LIVE_SNAPSHOT["futures_upnl"] = round(sum(float(x.get("unRealizedProfit") or 0) for x in pmap.values()), 4)
+            _LIVE_SNAPSHOT["last_event_ms"] = now_ms
+            _LIVE_SNAPSHOT["last_event_type"] = "ACCOUNT_UPDATE"
+            _LIVE_SNAPSHOT["ok"] = True
+    elif ev == "ORDER_TRADE_UPDATE":
+        o = msg.get("o") or {}
+        st = str(o.get("X") or "")
+        sym = str(o.get("s") or "")
+        with _SNAP_LOCK:
+            _LIVE_SNAPSHOT["last_event_ms"] = now_ms
+            _LIVE_SNAPSHOT["last_event_type"] = f"ORDER:{st}:{sym}"
+        if st in ("FILLED", "PARTIALLY_FILLED", "EXPIRED"):
+            threading.Thread(target=test_connection_and_balances, daemon=True).start()
+
+
+def _user_stream_worker() -> None:
+    """Background millisecond Binance Futures User Data WebSocket + 15s REST reconciliation."""
+    import websockets
+
+    async def _run() -> None:
+        last_rest_ts = 0.0
+        while True:
+            api_key, api_secret = _get_credentials()
+            if not api_key or not api_secret:
+                with _SNAP_LOCK:
+                    _LIVE_SNAPSHOT["stream_connected"] = False
+                    _LIVE_SNAPSHOT["sync_mode"] = "unconfigured"
+                await asyncio.sleep(5.0)
+                continue
+
+            listen_key, err = _create_listen_key()
+            if not listen_key:
+                with _SNAP_LOCK:
+                    _LIVE_SNAPSHOT["stream_connected"] = False
+                    _LIVE_SNAPSHOT["sync_mode"] = "rest"
+                await asyncio.sleep(8.0)
+                continue
+
+            ws_url = f"{FSTREAM_WS_URL}/{listen_key}"
+            last_keepalive = time.time()
+            try:
+                async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20, close_timeout=5) as ws:
+                    with _SNAP_LOCK:
+                        _LIVE_SNAPSHOT["stream_connected"] = True
+                        _LIVE_SNAPSHOT["sync_mode"] = "ws_ms"
+                        _LIVE_SNAPSHOT["last_event_ms"] = int(time.time() * 1000)
+                        _LIVE_SNAPSHOT["last_event_type"] = "WS_CONNECTED"
+                    while True:
+                        now = time.time()
+                        if now - last_keepalive >= 1500.0:  # renew listenKey every 25 min
+                            last_keepalive = now
+                            threading.Thread(target=_keepalive_listen_key, daemon=True).start()
+                        if now - last_rest_ts >= 15.0:  # gentle 15s REST reconciliation (40 weight/min << 2400)
+                            last_rest_ts = now
+                            threading.Thread(target=test_connection_and_balances, daemon=True).start()
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                            msg = json.loads(raw)
+                            if isinstance(msg, dict):
+                                if msg.get("e") == "listenKeyExpired":
+                                    break
+                                _apply_user_stream_event(msg)
+                        except asyncio.TimeoutError:
+                            continue
+            except Exception:
+                with _SNAP_LOCK:
+                    _LIVE_SNAPSHOT["stream_connected"] = False
+                    _LIVE_SNAPSHOT["sync_mode"] = "reconnecting"
+                await asyncio.sleep(3.0)
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(_run())
+    except Exception:
+        pass
+
+
+def ensure_user_stream_started() -> None:
+    """Start the millisecond Binance Futures User Data WebSocket daemon once."""
+    global _STREAM_STARTED
+    api_key, api_secret = _get_credentials()
+    if not api_key or not api_secret:
+        return
+    with _STREAM_LOCK:
+        if _STREAM_STARTED:
+            return
+        _STREAM_STARTED = True
+    threading.Thread(target=_user_stream_worker, daemon=True, name="binance-user-ws").start()
 
 
 def _ensure_isolated_and_leverage(symbol: str, leverage: int) -> Tuple[bool, str]:

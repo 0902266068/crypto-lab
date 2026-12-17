@@ -2101,6 +2101,13 @@ def api_binance_status(request: Request):
     return binance_client.get_status()
 
 
+@app.get("/api/binance/live")
+def api_binance_live(request: Request):
+    _require_localhost(request)
+    binance_client.ensure_user_stream_started()
+    return binance_client.get_live_snapshot()
+
+
 @app.post("/api/binance/test")
 def api_binance_test(request: Request):
     _require_localhost(request)

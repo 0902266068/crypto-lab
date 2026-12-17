@@ -1217,40 +1217,52 @@ def _apply_scan(req: ScanAllRequest, rows):
             else reason
         )
 
-        if req.auto_execute and action == "buy" and state["cash"] >= min(req.order_amount, 200.0):
-            buy_amt = min(req.order_amount, state["cash"])
-            if stop_px and stop_px < price:
-                sl_dist = (price - stop_px) / price
-                if sl_dist >= 0.005:
-                    risk_1r = float(state.get("initial_cash", 2000.0)) * q_risk_pct
-                    buy_amt = min(buy_amt, risk_1r / sl_dist)
-                    reason += f"（分數凱利風險{q_risk_pct*100:.1f}%，停損{stop_px:.4f}，配置{buy_amt:.1f}）"
-            state = execute_paper_trade(
-                market=r["market"], symbol=sym, side="buy", price=price,
-                amount=buy_amt,
-                note=f"[AI機構多因子做多] {reason}",
+        def _calc_dynamic_order_amt(cur_state: Dict[str, Any], stop_p: Optional[float], px: float, risk_pct: float, is_short_side: bool) -> float:
+            pos_val = sum(
+                float(pv.get("margin") or (float(pv.get("qty") or 0) * float(pv.get("avg_price") or 0)))
+                for pv in (cur_state.get("positions") or {}).values()
             )
-            init_sl = round(max(stop_px or (price * 0.96), price * 0.96), 10)
-            init_tp = round(q_tp_px or fib_236 or (price * 1.05), 10)
-            state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
-            actions_taken.append(f"做多 {sym} @ {price}")
-        elif req.auto_execute and action == "short" and state["cash"] >= min(req.order_amount, 200.0):
-            short_amt = min(req.order_amount, state["cash"])
-            if stop_px and stop_px > price:
-                sl_dist = (stop_px - price) / price
-                if sl_dist >= 0.005:
-                    risk_1r = float(state.get("initial_cash", 2000.0)) * q_risk_pct
-                    short_amt = min(short_amt, risk_1r / sl_dist)
-                    reason += f"（分數凱利風險{q_risk_pct*100:.1f}%，空單停損{stop_px:.4f}，保證金{short_amt:.1f}）"
-            state = execute_paper_trade(
-                market=r["market"], symbol=sym, side="short", price=price,
-                amount=short_amt,
-                note=f"[AI機構多因子做空] {reason}",
-            )
-            init_sl = round(min(stop_px or (price * 1.035), price * 1.035), 10)
-            init_tp = round(q_tp_px or fb_236 or (price * 0.95), 10)
-            state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
-            actions_taken.append(f"做空 {sym} @ {price}")
+            total_eq = max(float(cur_state.get("cash") or 0.0) + pos_val, float(cur_state.get("initial_cash") or 2000.0))
+            pct = float(AUTO_CFG.get("position_pct", 8.0)) / 100.0
+            # Scale smoothly by quant conviction (1.5% -> 0.85x, 2.0% -> 1.0x, 2.5% -> 1.15x)
+            conv_mult = max(0.75, min(1.20, risk_pct / 0.02)) if risk_pct > 0 else 1.0
+            target = round(total_eq * pct * conv_mult, 2)
+            # Also honor ATR / Fractional Kelly cap if tighter
+            if stop_p and px > 0:
+                sl_d = ((stop_p - px) / px) if is_short_side else ((px - stop_p) / px)
+                if sl_d >= 0.005:
+                    target = min(target, round((total_eq * risk_pct) / sl_d, 2))
+            # Never exceed 10% of equity per single base entry or available cash
+            max_single = round(total_eq * 0.10, 2)
+            avail = float(cur_state.get("cash") or 0.0)
+            return round(max(0.0, min(target, max_single, avail)), 2)
+
+        if req.auto_execute and action == "buy" and state["cash"] >= 200.0:
+            buy_amt = _calc_dynamic_order_amt(state, stop_px, price, q_risk_pct, False)
+            if buy_amt >= 200.0:
+                reason += f"（動態8%複利倉位｜風險{q_risk_pct*100:.1f}%，停損{stop_px or price*0.96:.4f}，投入{buy_amt:.1f}）"
+                state = execute_paper_trade(
+                    market=r["market"], symbol=sym, side="buy", price=price,
+                    amount=buy_amt,
+                    note=f"[AI機構多因子做多] {reason}",
+                )
+                init_sl = round(max(stop_px or (price * 0.96), price * 0.96), 10)
+                init_tp = round(q_tp_px or fib_236 or (price * 1.05), 10)
+                state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
+                actions_taken.append(f"做多 {sym} @ {price} (${buy_amt:.0f})")
+        elif req.auto_execute and action == "short" and state["cash"] >= 200.0:
+            short_amt = _calc_dynamic_order_amt(state, stop_px, price, q_risk_pct, True)
+            if short_amt >= 200.0:
+                reason += f"（動態8%複利倉位｜風險{q_risk_pct*100:.1f}%，空單停損{stop_px or price*1.035:.4f}，保證金{short_amt:.1f}）"
+                state = execute_paper_trade(
+                    market=r["market"], symbol=sym, side="short", price=price,
+                    amount=short_amt,
+                    note=f"[AI機構多因子做空] {reason}",
+                )
+                init_sl = round(min(stop_px or (price * 1.035), price * 1.035), 10)
+                init_tp = round(q_tp_px or fb_236 or (price * 0.95), 10)
+                state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
+                actions_taken.append(f"做空 {sym} @ {price} (${short_amt:.0f})")
         elif req.auto_execute and action == "sell" and pos and pos_side == "long":
             state = execute_paper_trade(
                 market=r["market"], symbol=sym, side="sell", price=price,
@@ -1285,7 +1297,7 @@ def _apply_scan(req: ScanAllRequest, rows):
 # Signals are acted on as soon as they appear (no fixed 30-minute wait).
 # Crypto: checked every 15s (Binance has generous limits). Stocks: every 120s (free quote source limits).
 AUTO_CFG: Dict[str, Any] = {
-    "enabled": True, "order_amount": 400.0, "crypto_sec": 60, "stock_sec": 120,
+    "enabled": True, "order_amount": 400.0, "position_pct": 8.0, "crypto_sec": 60, "stock_sec": 120,
     "ai_gate": True, "ollama_model": "crypto-trader-ai:latest",
     "trailing_enabled": True, "trailing_activate_pct": 1.2, "trailing_callback_pct": 1.0,
     "pyramid_enabled": True, "min_quant_score": 75, "max_positions": 20, "daily_loss_limit_pct": -10.0,
@@ -1335,7 +1347,9 @@ def _try_pyramid_scale_in(sym: str, pos: Dict[str, Any], price: float, snap: Dic
         if (not is_short) and snap.get("bear_rev"):
             return None
 
-    add_amt = round(float(AUTO_CFG.get("order_amount", 400.0)) * scale_ratio, 2)
+    cur_notional = float(pos.get("margin") or (float(pos.get("qty") or 0) * avg_p))
+    orig_base = (cur_notional / 1.60) if p_cnt == 1 else cur_notional
+    add_amt = round(max(orig_base, float(AUTO_CFG.get("order_amount", 400.0))) * scale_ratio, 2)
     if add_amt < 50.0:
         return None
 
@@ -1671,7 +1685,8 @@ def _patrol_single_position(sym: str, pos: Dict[str, Any], state: Dict[str, Any]
     thought = res["thought"]
     rev_item = {"symbol": sym, "action": res["action"], "thought": thought, "new_sl": res["new_sl"], "new_tp": res["new_tp"]}
     pnl_pct = ((avg_p - price) / avg_p * 100.0) if (pos_side == "short" and avg_p > 0) else (((price - avg_p) / avg_p * 100.0) if avg_p > 0 else 0.0)
-    allow_ai_close = (pnl_pct >= 1.2 or pnl_pct <= -2.5)
+    # Let +1.2% trailing TP & +2.0% pyramiding run; AI patrol may only manually close at >= +3.0% profit or <= -2.8% breakdown
+    allow_ai_close = (pnl_pct >= 3.0 or pnl_pct <= -2.8)
     act_txt = None
     if res["action"] == "close" and AUTO_CFG["enabled"] and allow_ai_close:
         close_side = "cover" if pos_side == "short" else "sell"
@@ -1816,6 +1831,7 @@ def api_auto_status():
     return {
         "enabled": AUTO_CFG["enabled"],
         "order_amount": AUTO_CFG["order_amount"],
+        "position_pct": AUTO_CFG.get("position_pct", 8.0),
         "ai_gate": AUTO_CFG["ai_gate"],
         "ollama_model": AUTO_CFG["ollama_model"],
         "trailing_enabled": AUTO_CFG["trailing_enabled"],

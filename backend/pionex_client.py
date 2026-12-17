@@ -300,15 +300,27 @@ def test_connection_and_balances() -> Dict[str, Any]:
                 usdt_free = free_v
 
     fut_usdt = None
+    fut_assets = None
+    fut_upnl = 0.0
     if fut_data and isinstance(fut_data.get("data"), dict):
         d = fut_data["data"]
-        for k in ("availableBalance", "walletBalance", "balance", "free"):
-            if d.get(k) is not None:
+        for fb in (d.get("balances") or []):
+            if str(fb.get("coin") or "").upper() == "USDT":
                 try:
-                    fut_usdt = float(d[k])
-                    break
+                    fut_usdt = float(fb.get("available") or fb.get("free") or fb.get("assets") or 0)
+                    fut_assets = float(fb.get("assets") or fut_usdt)
+                    fut_upnl = float(fb.get("unrealizedPnL") or 0)
                 except Exception:
                     pass
+                break
+        if fut_usdt is None:
+            for k in ("availableBalance", "walletBalance", "balance", "free"):
+                if d.get(k) is not None:
+                    try:
+                        fut_usdt = float(d[k])
+                        break
+                    except Exception:
+                        pass
 
     ok = (bal_data is not None) or (fut_data is not None)
     eff_usdt = fut_usdt if fut_usdt is not None else usdt_free

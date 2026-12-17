@@ -251,7 +251,7 @@
       <a href="#sec-chart">📈 K線看盤</a>
       <a href="#sec-scanner">🌐 全市場掃描</a>
       <a href="#sec-paper">📝 模擬盤 / AI操盤</a>
-      <a href="#sec-pionex" class="nav-pionex">🔐 派網實盤</a>
+      <a href="#sec-pionex" class="nav-pionex" id="nav-pionex-pill">🔐 派網實盤 (同步中)</a>
       <a href="#sec-backtest">🧪 策略回測</a>
       <a href="#sec-kb">📚 百年知識庫</a>
     </nav>
@@ -548,7 +548,7 @@
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
           <div style="display:flex; align-items:center; gap:8px;">
             <span class="live-dot"></span>
-            <span style="font-weight:700; font-size:13px; color:#fde047;">📊 派網實盤帳戶與即時合約倉位（每 15 秒自動同步交易所）</span>
+            <span style="font-weight:700; font-size:13px; color:#fde047;">📊 派網實盤帳戶與即時合約倉位（WebSocket 即時跳價 ＋ 每 5 秒同步交易所）</span>
             <span id="px-pos-updated" style="font-size:11.5px; color:var(--muted);">同步中...</span>
           </div>
           <button class="ghost" id="px-refresh-pos-btn" style="padding:3px 9px; font-size:12px; border-color:#fbbf24; color:#fde047;">🔄 立即刷新實盤倉位</button>
@@ -637,12 +637,16 @@
     let portfolioWsKey = "";
     const latestPrices = {};
     let lastPaperState = null;
+    let lastPionexData = null;
+    let pxLiveSyms = [];
 
     function connectPortfolioStream(positions) {
-      const cryptoSyms = Object.entries(positions || {})
-        .filter(([sym, p]) => p.market === "crypto" || sym.endsWith("USDT"))
-        .map(([sym]) => sym.toLowerCase())
-        .sort();
+      const symSet = new Set();
+      Object.entries(positions || {}).forEach(([sym, p]) => {
+        if (p.market === "crypto" || sym.endsWith("USDT")) symSet.add(sym.toLowerCase());
+      });
+      (pxLiveSyms || []).forEach(s => symSet.add(s.toLowerCase()));
+      const cryptoSyms = Array.from(symSet).sort();
       const key = cryptoSyms.join(",");
       if (key === portfolioWsKey) return;
       portfolioWsKey = key;
@@ -659,6 +663,9 @@
         if (!d || !d.s || !d.c) return;
         latestPrices[d.s] = parseFloat(d.c);
         updatePositionsLive();
+        if (lastPionexData && (lastPionexData.futures_positions || []).length) {
+          renderPionexLivePositions(lastPionexData, true);
+        }
       };
     }
 
@@ -1796,14 +1803,16 @@
       if (st.daily_loss_limit_usdt) document.getElementById("px-loss-lim").value = st.daily_loss_limit_usdt;
       document.getElementById("px-native-sl").checked = st.place_native_sl !== false;
     }
-    function renderPionexLivePositions(d) {
+    function renderPionexLivePositions(d, isTick = false) {
       if (!d) return;
+      if (!isTick) lastPionexData = d;
       const tbody = document.getElementById("px-pos-tbody");
       const updEl = document.getElementById("px-pos-updated");
       const assetsEl = document.getElementById("px-kpi-assets");
       const availEl = document.getElementById("px-kpi-avail");
       const upnlEl = document.getElementById("px-kpi-upnl");
       const cntEl = document.getElementById("px-kpi-poscnt");
+      const navPill = document.getElementById("nav-pionex-pill");
 
       // Parse USDT balance detail from futures_detail.balances
       let usdtAssets = d.futures_usdt;
@@ -1818,34 +1827,14 @@
       }
 
       const positions = Array.isArray(d.futures_positions) ? d.futures_positions : [];
-      if (positions.length && totalUpnl === 0) {
-        totalUpnl = positions.reduce((acc, p) => acc + parseFloat(p.unrealizedPnL ?? p.unRealizedProfit ?? p.pnl ?? 0), 0);
+      if (!isTick) {
+        pxLiveSyms = positions.map(p => String(p.symbol || "").toUpperCase().replace("_USDT_PERP", "USDT")).filter(Boolean);
+        connectPortfolioStream((lastPaperState && lastPaperState.positions) || {});
       }
 
-      if (assetsEl) assetsEl.textContent = (usdtAssets !== null && usdtAssets !== undefined && !isNaN(usdtAssets)) ? `${Number(usdtAssets).toFixed(4)} USDT` : "--";
-      if (availEl) availEl.textContent = (usdtAvail !== null && usdtAvail !== undefined && !isNaN(usdtAvail)) ? `${Number(usdtAvail).toFixed(4)} USDT` : "--";
-      if (upnlEl) {
-        const sign = totalUpnl > 0 ? "+" : "";
-        upnlEl.textContent = `${sign}${totalUpnl.toFixed(4)} USDT`;
-        upnlEl.style.color = totalUpnl > 0 ? "var(--green)" : (totalUpnl < 0 ? "var(--red)" : "var(--text)");
-      }
-      if (cntEl) cntEl.textContent = `${positions.length} / ${_pxMaxPos}`;
-      if (updEl) updEl.textContent = `更新於 ${new Date().toLocaleTimeString("zh-TW")}`;
-
-      if (!tbody) return;
-      if (d.positions_error) {
-        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:#f87171; padding:12px;">查詢持倉失敗：${d.positions_error}</td></tr>`;
-        return;
-      }
-      if (!positions.length) {
-        const hint = _pxLive
-          ? "目前派網實盤尚無持倉（跟單已開啟，待 AI 捕捉到高勝率新訊號時將自動開倉並即時顯示於此）"
-          : "目前派網合約尚無持倉（唯讀安全模式）";
-        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:var(--muted); padding:14px;">${hint}</td></tr>`;
-        return;
-      }
-
-      tbody.innerHTML = positions.map(p => {
+      // Recompute live unrealized PnL from WebSocket ticks when positions are open
+      let liveUpnlSum = 0;
+      const rowsHtml = positions.map(p => {
         const sym = String(p.symbol || "--").toUpperCase();
         const rawSize = parseFloat(p.size ?? p.positionAmt ?? 0);
         const absSize = Math.abs(rawSize);
@@ -1854,12 +1843,19 @@
         const lev = p.leverage ? `${p.leverage}x` : "--";
         const entry = parseFloat(p.avgPrice ?? p.entryPrice ?? p.openPrice ?? 0);
         const binanceSym = sym.replace("_USDT_PERP", "USDT");
-        const mark = parseFloat(p.markPrice ?? p.lastPrice ?? latestPrices[binanceSym] ?? entry);
+        const wsPx = latestPrices[binanceSym];
+        const mark = (wsPx && wsPx > 0) ? wsPx : parseFloat(p.markPrice ?? p.lastPrice ?? entry);
         const margin = parseFloat(p.margin ?? p.initialMargin ?? p.positionMargin ?? 0);
-        let upnl = parseFloat(p.unrealizedPnL ?? p.unRealizedProfit ?? p.pnl ?? NaN);
-        if (isNaN(upnl) && entry > 0 && mark > 0) {
-          upnl = (isLong ? (mark - entry) : (entry - mark)) * absSize;
+        let upnl = NaN;
+        if (wsPx && wsPx > 0 && entry > 0) {
+          upnl = (isLong ? (wsPx - entry) : (entry - wsPx)) * absSize;
+        } else {
+          upnl = parseFloat(p.unrealizedPnL ?? p.unRealizedProfit ?? p.pnl ?? NaN);
+          if (isNaN(upnl) && entry > 0 && mark > 0) {
+            upnl = (isLong ? (mark - entry) : (entry - mark)) * absSize;
+          }
         }
+        if (!isNaN(upnl)) liveUpnlSum += upnl;
         const roePct = (margin > 0 && !isNaN(upnl)) ? (upnl / margin * 100) : (entry > 0 && mark > 0 ? ((isLong ? (mark - entry) : (entry - mark)) / entry * 100) : 0);
         const liq = parseFloat(p.liquidationPrice ?? p.liqPrice ?? 0);
         const pnlColor = upnl > 0 ? "var(--green)" : (upnl < 0 ? "var(--red)" : "var(--text)");
@@ -1877,8 +1873,41 @@
           </tr>
         `;
       }).join("");
+
+      if (positions.length) totalUpnl = liveUpnlSum;
+
+      if (assetsEl) assetsEl.textContent = (usdtAssets !== null && usdtAssets !== undefined && !isNaN(usdtAssets)) ? `${Number(usdtAssets).toFixed(4)} USDT` : "--";
+      if (availEl) availEl.textContent = (usdtAvail !== null && usdtAvail !== undefined && !isNaN(usdtAvail)) ? `${Number(usdtAvail).toFixed(4)} USDT` : "--";
+      if (upnlEl) {
+        const sign = totalUpnl > 0 ? "+" : "";
+        upnlEl.textContent = `${sign}${totalUpnl.toFixed(4)} USDT`;
+        upnlEl.style.color = totalUpnl > 0 ? "var(--green)" : (totalUpnl < 0 ? "var(--red)" : "var(--text)");
+      }
+      if (cntEl) cntEl.textContent = `${positions.length} / ${_pxMaxPos}`;
+      if (navPill) {
+        const pnlTag = positions.length ? ` ｜ ${totalUpnl >= 0 ? '+' : ''}${totalUpnl.toFixed(2)}U` : "";
+        navPill.textContent = `🔐 派網實盤 (${positions.length}/${_pxMaxPos}${pnlTag})`;
+      }
+      if (updEl && !isTick) updEl.textContent = `同步於 ${new Date().toLocaleTimeString("zh-TW")}`;
+
+      if (!tbody) return;
+      if (d.positions_error) {
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:#f87171; padding:12px;">查詢持倉失敗：${d.positions_error}</td></tr>`;
+        return;
+      }
+      if (!positions.length) {
+        const hint = _pxLive
+          ? "目前派網實盤尚無持倉（跟單已開啟，待 AI 捕捉到高勝率新訊號時將自動開倉並即時顯示於此）"
+          : "目前派網合約尚無持倉（唯讀安全模式）";
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:var(--muted); padding:14px;">${hint}</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rowsHtml;
     }
+    let _pxRefreshing = false;
     async function refreshPionexLive(showNotice = false) {
+      if (_pxRefreshing && !showNotice) return;
+      _pxRefreshing = true;
       try {
         const res = await fetch("/api/pionex/test", { method: "POST" });
         const d = await res.json();
@@ -1887,7 +1916,7 @@
           return;
         }
         renderPionexStatus(d.status);
-        renderPionexLivePositions(d);
+        renderPionexLivePositions(d, false);
         if (showNotice) {
           const info = document.getElementById("px-info");
           if (d.ok) {
@@ -1899,6 +1928,8 @@
         }
       } catch (e) {
         if (showNotice) document.getElementById("px-info").textContent = `❌ 測試錯誤: ${e.message}`;
+      } finally {
+        _pxRefreshing = false;
       }
     }
     async function loadPionexStatus() {
@@ -1962,7 +1993,7 @@
     scanAllMarkets(false);
     loadHistoryKB();
     loadPionexStatus();
-    setInterval(() => refreshPionexLive(false), 15000);
+    setInterval(() => refreshPionexLive(false), 5000);
     setInterval(loadHistoryKB, 60000);
   </script>
 </body>

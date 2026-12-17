@@ -1,0 +1,558 @@
+"""Hardened Binance USDT-M Perpetual Futures API Client (https://fapi.binance.com).
+
+Security & Risk Controls (tailored for micro real-money accounts like 1,800 TWD / ~55-60 USDT):
+  1. Secrets (BINANCE_API_KEY / BINANCE_API_SECRET) are loaded ONLY from local .env (gitignored);
+     NEVER logged, NEVER returned in API responses (only masked key preview).
+  2. Default READ-ONLY mode (`live_enabled = False`) on boot. Enabling live orders requires
+     successful auth test + explicit `yes` confirmation.
+  3. Hard risk caps enforced before any order leaves the machine:
+     - Default single margin: 15.0 USDT (hard ceiling 50.0 USDT)
+     - Default max simultaneous positions: 2
+     - Volatility-adaptive auto-leverage 1x~3x ISOLATED (hard ceiling 3x)
+     - Daily realized loss circuit breaker: -3.5 USDT
+  4. Automatic precision & stepSize/tickSize rounding from /fapi/v1/exchangeInfo.
+  5. Automatic exchange-native STOP_MARKET Stop-Loss + trailing breakeven sync.
+  6. Local audit trail in data/binance_audit.log (gitignored; zero secret exposure).
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import os
+import threading
+import time
+from decimal import Decimal, ROUND_DOWN
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
+
+import httpx
+
+BASE_URL = "https://fapi.binance.com"
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+AUDIT_LOG = Path(__file__).resolve().parent.parent / "data" / "binance_audit.log"
+
+_RATE_LOCK = threading.Lock()
+_LAST_REQ_TS = 0.0
+_MIN_INTERVAL_SEC = 0.15  # <= 6.5 req/s (well under Binance Futures 2400 weight/min)
+
+_SYM_LOCK = threading.Lock()
+_SYM_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
+
+_CFG_LOCK = threading.Lock()
+_ACTIVE_SL_ORDERS: Dict[str, Dict[str, Any]] = {}  # sym -> {"orderId": int, "last_sl": float, "last_ts": float, "side": str}
+_LAST_TEST_AUDIT_TS = 0.0
+_MAJOR_PERPS = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"}
+
+BINANCE_CFG: Dict[str, Any] = {
+    "live_enabled": False,          # ALWAYS starts False (read-only) on boot!
+    "order_usdt": 15.0,             # Recommended for 1,800 TWD (~55-60 USDT): 15 USDT margin/order
+    "max_order_usdt": 20.0,         # Hard single-order ceiling (cannot exceed 50 USDT)
+    "max_positions": 2,             # Max 2 open positions
+    "auto_leverage": True,          # AI auto-selects 1x/2x/3x isolated by ATR volatility & signal grade
+    "leverage": 2,                  # Manual fallback leverage (hard ceiling 3x)
+    "daily_loss_limit_usdt": -3.5,  # Stop opening new live orders if daily PnL <= -3.5 USDT
+    "place_native_sl": True,        # Attach & auto-trail exchange-side STOP_MARKET SL
+    "auth_verified": False,
+    "last_error": "",
+    "last_balance_usdt": None,
+    "last_check_ts": 0,
+    "daily_realized_pnl_usdt": 0.0,
+    "daily_pnl_date": "",
+}
+
+
+def choose_optimal_leverage(symbol: str, quant_score: Optional[int] = None, atr_pct: Optional[float] = None) -> Tuple[int, str]:
+    """Wall Street Volatility-Adaptive Auto-Leverage (Capital Preservation First, Hard Cap 3x)."""
+    sc = int(quant_score or 80)
+    vol = float(atr_pct) if (atr_pct is not None and atr_pct > 0) else 3.0
+    sym = (symbol or "").upper()
+    if sym in _MAJOR_PERPS and vol <= 2.4 and sc >= 90:
+        return 3, f"主流低波({vol:.1f}%)＋SS級({sc}分)→3x"
+    if vol <= 3.8 and sc >= 82:
+        return 2, f"中波({vol:.1f}%)＋高共振({sc}分)→2x"
+    return 1, f"高波保護({vol:.1f}%/{sc}分)→1x"
+
+
+def _load_env() -> Dict[str, str]:
+    env: Dict[str, str] = dict(os.environ)
+    if ENV_FILE.exists():
+        for raw in ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def _get_credentials() -> Tuple[str, str]:
+    env = _load_env()
+    return env.get("BINANCE_API_KEY", "").strip(), env.get("BINANCE_API_SECRET", "").strip()
+
+
+def mask_key(k: str) -> str:
+    if not k:
+        return ""
+    if len(k) <= 8:
+        return "*" * len(k)
+    return f"{k[:4]}****{k[-4:]}"
+
+
+def _audit(event: str, detail: Dict[str, Any]) -> None:
+    """Append sanitized audit event to local gitignored log (NEVER writes keys/secrets)."""
+    try:
+        AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        safe_detail = {k: v for k, v in detail.items() if "secret" not in k.lower() and "key" not in k.lower()}
+        rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "event": event, **safe_detail}
+        with AUDIT_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _throttle() -> None:
+    global _LAST_REQ_TS
+    with _RATE_LOCK:
+        now = time.monotonic()
+        wait = _MIN_INTERVAL_SEC - (now - _LAST_REQ_TS)
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_REQ_TS = time.monotonic()
+
+
+def _request(
+    method: str,
+    path: str,
+    params: Optional[Dict[str, Any]] = None,
+    auth: bool = False,
+    timeout: float = 10.0,
+) -> Tuple[Optional[Any], str]:
+    _throttle()
+    q: Dict[str, Any] = {k: v for k, v in (params or {}).items() if v is not None}
+    headers: Dict[str, str] = {}
+
+    if auth:
+        api_key, api_secret = _get_credentials()
+        if not api_key or not api_secret:
+            return None, "尚未在 D:\\crypto-lab\\.env 設定 BINANCE_API_KEY / BINANCE_API_SECRET"
+        q["timestamp"] = int(time.time() * 1000)
+        q["recvWindow"] = 6000
+        qs = urlencode(q)
+        sig = hmac.new(api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
+        qs = f"{qs}&signature={sig}"
+        headers["X-MBX-APIKEY"] = api_key
+    else:
+        qs = urlencode(q)
+
+    url = f"{BASE_URL}{path}" + (f"?{qs}" if qs else "")
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            m = method.upper()
+            if m == "GET":
+                r = client.get(url, headers=headers)
+            elif m == "POST":
+                r = client.post(url, headers=headers)
+            elif m == "DELETE":
+                r = client.delete(url, headers=headers)
+            else:
+                return None, f"不支援的 HTTP method: {method}"
+        if r.status_code == 429 or r.status_code == 418:
+            return None, f"幣安 API 觸發限流 (HTTP {r.status_code})，已自動退避"
+        j = None
+        try:
+            j = r.json()
+        except Exception:
+            pass
+        if r.status_code >= 400:
+            if isinstance(j, dict) and j.get("msg"):
+                return None, f"幣安 API 錯誤 ({j.get('code', r.status_code)}): {j.get('msg')}"
+            return None, f"幣安 API HTTP {r.status_code}: {r.text[:160]}"
+        return j, ""
+    except Exception as e:
+        return None, f"幣安連線失敗: {str(e)[:120]}"
+
+
+def get_futures_symbols(force: bool = False) -> Dict[str, Dict[str, Any]]:
+    """Fetch & cache Binance USDT-M Perpetual Futures symbol filters (stepSize, tickSize, minNotional)."""
+    with _SYM_LOCK:
+        if not force and _SYM_CACHE["map"] and (time.time() - _SYM_CACHE["ts"] < 1800):
+            return _SYM_CACHE["map"]
+    data, err = _request("GET", "/fapi/v1/exchangeInfo", auth=False, timeout=12.0)
+    if err or not isinstance(data, dict):
+        return _SYM_CACHE["map"]
+    out: Dict[str, Dict[str, Any]] = {}
+    for s in (data.get("symbols") or []):
+        if s.get("status") != "TRADING" or s.get("contractType") != "PERPETUAL":
+            continue
+        if s.get("quoteAsset") != "USDT":
+            continue
+        name = str(s.get("symbol") or "").upper()
+        step_size = "0.001"
+        min_qty = 0.0
+        tick_size = "0.01"
+        min_notional = 5.0
+        for flt in (s.get("filters") or []):
+            ft = flt.get("filterType")
+            if ft == "LOT_SIZE":
+                step_size = str(flt.get("stepSize") or step_size)
+                min_qty = float(flt.get("minQty") or 0)
+            elif ft == "PRICE_FILTER":
+                tick_size = str(flt.get("tickSize") or tick_size)
+            elif ft == "MIN_NOTIONAL":
+                min_notional = float(flt.get("notional") or 5.0)
+        out[name] = {
+            "symbol": name,
+            "step_size": step_size,
+            "min_qty": min_qty,
+            "tick_size": tick_size,
+            "min_notional": min_notional,
+            "qty_precision": int(s.get("quantityPrecision") or 3),
+            "price_precision": int(s.get("pricePrecision") or 2),
+        }
+    with _SYM_LOCK:
+        _SYM_CACHE["ts"] = time.time()
+        _SYM_CACHE["map"] = out
+    return out
+
+
+def _round_step(val: float, step_str: str) -> str:
+    try:
+        step = Decimal(step_str).normalize()
+        d = (Decimal(str(val)) / step).to_integral_value(rounding=ROUND_DOWN) * step
+        return format(d.normalize(), "f")
+    except Exception:
+        return f"{val:.4f}"
+
+
+def get_status() -> Dict[str, Any]:
+    """Return safe public status (masked key, NEVER exposes secret)."""
+    api_key, api_secret = _get_credentials()
+    with _CFG_LOCK:
+        cfg = dict(BINANCE_CFG)
+    return {
+        "configured": bool(api_key and api_secret),
+        "api_key_masked": mask_key(api_key),
+        "has_secret": bool(api_secret),
+        "live_enabled": bool(cfg["live_enabled"]),
+        "order_usdt": cfg["order_usdt"],
+        "max_order_usdt": cfg["max_order_usdt"],
+        "max_positions": cfg["max_positions"],
+        "auto_leverage": bool(cfg.get("auto_leverage", True)),
+        "leverage": cfg["leverage"],
+        "daily_loss_limit_usdt": cfg["daily_loss_limit_usdt"],
+        "place_native_sl": cfg["place_native_sl"],
+        "auth_verified": cfg["auth_verified"],
+        "last_balance_usdt": cfg["last_balance_usdt"],
+        "last_check_ts": cfg["last_check_ts"],
+        "last_error": cfg["last_error"],
+        "daily_realized_pnl_usdt": cfg["daily_realized_pnl_usdt"],
+    }
+
+
+def update_config(
+    live_enabled: Optional[bool] = None,
+    confirm: str = "",
+    order_usdt: Optional[float] = None,
+    max_positions: Optional[int] = None,
+    auto_leverage: Optional[bool] = None,
+    leverage: Optional[int] = None,
+    daily_loss_limit_usdt: Optional[float] = None,
+    place_native_sl: Optional[bool] = None,
+) -> Tuple[Dict[str, Any], str]:
+    """Update Binance Futures risk settings with strict hard-ceiling enforcement."""
+    with _CFG_LOCK:
+        if order_usdt is not None:
+            BINANCE_CFG["order_usdt"] = round(max(5.0, min(50.0, float(order_usdt))), 2)
+            BINANCE_CFG["max_order_usdt"] = max(BINANCE_CFG["order_usdt"], min(50.0, BINANCE_CFG["order_usdt"] * 1.35))
+        if max_positions is not None:
+            BINANCE_CFG["max_positions"] = max(1, min(5, int(max_positions)))
+        if auto_leverage is not None:
+            BINANCE_CFG["auto_leverage"] = bool(auto_leverage)
+        if leverage is not None:
+            BINANCE_CFG["leverage"] = max(1, min(3, int(leverage)))
+        if daily_loss_limit_usdt is not None:
+            val = float(daily_loss_limit_usdt)
+            BINANCE_CFG["daily_loss_limit_usdt"] = round(min(-1.0, max(-50.0, -abs(val))), 2)
+        if place_native_sl is not None:
+            BINANCE_CFG["place_native_sl"] = bool(place_native_sl)
+
+        if live_enabled is not None:
+            if live_enabled:
+                if (confirm or "").strip().lower() not in ("yes", "y"):
+                    return get_status(), "啟用實盤請輸入 yes 確認"
+                if not BINANCE_CFG["auth_verified"]:
+                    return get_status(), "請先點擊「唯讀測試連線與餘額」驗證幣安 API 金鑰成功後，才能啟用實盤！"
+                BINANCE_CFG["live_enabled"] = True
+                _audit("LIVE_ENABLED", {
+                    "order_usdt": BINANCE_CFG["order_usdt"],
+                    "max_positions": BINANCE_CFG["max_positions"],
+                    "auto_leverage": BINANCE_CFG["auto_leverage"],
+                    "leverage": BINANCE_CFG["leverage"],
+                })
+            else:
+                BINANCE_CFG["live_enabled"] = False
+                _audit("LIVE_DISABLED", {})
+    return get_status(), ""
+
+
+def get_open_futures_positions() -> Tuple[List[Dict[str, Any]], str]:
+    """Read-only fetch of open Binance USDT-M Perpetual Futures positions."""
+    data, err = _request("GET", "/fapi/v2/positionRisk", auth=True)
+    if err or not isinstance(data, list):
+        return [], err or "無法解析幣安持倉資料"
+    active: List[Dict[str, Any]] = []
+    for p in data:
+        amt = float(p.get("positionAmt") or 0)
+        if abs(amt) <= 0:
+            continue
+        active.append({
+            "symbol": str(p.get("symbol") or "").upper(),
+            "side": "LONG" if amt > 0 else "SHORT",
+            "size": abs(amt),
+            "positionAmt": amt,
+            "leverage": int(float(p.get("leverage") or 1)),
+            "marginType": p.get("marginType") or "isolated",
+            "entryPrice": float(p.get("entryPrice") or 0),
+            "markPrice": float(p.get("markPrice") or 0),
+            "unRealizedProfit": float(p.get("unRealizedProfit") or 0),
+            "liquidationPrice": float(p.get("liquidationPrice") or 0),
+            "isolatedMargin": float(p.get("isolatedMargin") or 0),
+            "notional": abs(float(p.get("notional") or 0)),
+        })
+    return active, ""
+
+
+def test_connection_and_balances() -> Dict[str, Any]:
+    """100% READ-ONLY authentication, USDT-M balance, and open positions check."""
+    global _LAST_TEST_AUDIT_TS
+    api_key, api_secret = _get_credentials()
+    if not api_key or not api_secret:
+        with _CFG_LOCK:
+            BINANCE_CFG["auth_verified"] = False
+            BINANCE_CFG["last_error"] = "尚未在 D:\\crypto-lab\\.env 填入 BINANCE_API_KEY 與 BINANCE_API_SECRET"
+        return {
+            "ok": False,
+            "error": BINANCE_CFG["last_error"],
+            "futures_usdt": None,
+            "futures_wallet_usdt": None,
+            "futures_upnl": 0.0,
+            "futures_positions": [],
+            "positions_error": "",
+            "perp_symbols_count": len(get_futures_symbols()),
+            "status": get_status(),
+        }
+
+    # Single lightweight /fapi/v2/account call returns balances + wallet equity + unrealized PnL
+    acc_data, acc_err = _request("GET", "/fapi/v2/account", auth=True)
+    positions, pos_err = get_open_futures_positions() if not acc_err else ([], acc_err)
+
+    avail_usdt = None
+    wallet_usdt = None
+    total_upnl = 0.0
+    if isinstance(acc_data, dict):
+        try:
+            avail_usdt = float(acc_data.get("availableBalance") or 0)
+            wallet_usdt = float(acc_data.get("totalMarginBalance") or acc_data.get("totalWalletBalance") or avail_usdt)
+            total_upnl = float(acc_data.get("totalUnrealizedProfit") or 0)
+        except Exception:
+            pass
+
+    ok = (acc_data is not None) and (not acc_err)
+    perp_syms = get_futures_symbols()
+
+    with _CFG_LOCK:
+        BINANCE_CFG["auth_verified"] = ok
+        BINANCE_CFG["last_check_ts"] = int(time.time())
+        BINANCE_CFG["last_balance_usdt"] = round(avail_usdt, 4) if (ok and avail_usdt is not None) else None
+        BINANCE_CFG["last_error"] = "" if ok else acc_err
+
+    now = time.time()
+    if now - _LAST_TEST_AUDIT_TS >= 60.0 or not ok:
+        _LAST_TEST_AUDIT_TS = now
+        _audit("READONLY_TEST", {"ok": ok, "avail_usdt": avail_usdt, "wallet_usdt": wallet_usdt, "open_pos": len(positions), "err": "" if ok else acc_err})
+
+    return {
+        "ok": ok,
+        "error": "" if ok else acc_err,
+        "futures_usdt": round(avail_usdt, 4) if avail_usdt is not None else None,
+        "futures_wallet_usdt": round(wallet_usdt, 4) if wallet_usdt is not None else None,
+        "futures_upnl": round(total_upnl, 4),
+        "futures_positions": positions,
+        "positions_error": pos_err,
+        "perp_symbols_count": len(perp_syms),
+        "status": get_status(),
+    }
+
+
+def _ensure_isolated_and_leverage(symbol: str, leverage: int) -> Tuple[bool, str]:
+    """Force ISOLATED margin mode and set leverage (1x~3x) on Binance USDT-M symbol."""
+    lev = max(1, min(3, int(leverage)))
+    # Ignore -4046 ("No need to change margin type")
+    _, m_err = _request("POST", "/fapi/v1/marginType", params={"symbol": symbol, "marginType": "ISOLATED"}, auth=True)
+    if m_err and "-4046" not in m_err and "No need to change margin type" not in m_err:
+        _audit("SET_MARGIN_TYPE", {"symbol": symbol, "ok": False, "err": m_err})
+    _, l_err = _request("POST", "/fapi/v1/leverage", params={"symbol": symbol, "leverage": lev}, auth=True)
+    _audit("SET_LEVERAGE", {"symbol": symbol, "leverage": lev, "ok": not l_err, "err": l_err})
+    return (not l_err), l_err
+
+
+def _place_native_sl(symbol: str, sl_side: str, sl_price: float, meta: Dict[str, Any]) -> Tuple[Optional[int], str]:
+    """Place exchange-native STOP_MARKET closePosition=true stop-loss on Binance."""
+    stop_str = _round_step(sl_price, meta["tick_size"])
+    res, err = _request(
+        "POST",
+        "/fapi/v1/order",
+        params={
+            "symbol": symbol,
+            "side": sl_side,
+            "type": "STOP_MARKET",
+            "stopPrice": stop_str,
+            "closePosition": "true",
+            "workingType": "MARK_PRICE",
+        },
+        auth=True,
+    )
+    oid = res.get("orderId") if isinstance(res, dict) else None
+    _audit("LIVE_SL_ATTACH", {"symbol": symbol, "side": sl_side, "stopPrice": stop_str, "orderId": oid, "ok": not err, "err": err})
+    return oid, err
+
+
+def sync_binance_trailing_sl(symbol: str, new_sl_price: float) -> Tuple[bool, str]:
+    """Move Binance exchange-side STOP_MARKET SL to lock breakeven & trail profit automatically."""
+    if not BINANCE_CFG.get("live_enabled") or not BINANCE_CFG.get("place_native_sl"):
+        return False, "inactive"
+    sym = (symbol or "").upper()
+    rec = _ACTIVE_SL_ORDERS.get(sym)
+    if not rec or not new_sl_price or new_sl_price <= 0:
+        return False, "no_sl_order"
+    now = time.time()
+    if now - float(rec.get("last_ts") or 0) < 10.0:
+        return False, "throttled"
+    if abs(new_sl_price - float(rec.get("last_sl") or 0)) / max(new_sl_price, 1e-12) < 0.002:
+        return False, "unchanged"
+    meta = get_futures_symbols().get(sym)
+    if not meta:
+        return False, "no_meta"
+
+    # Place new SL first, then cancel old SL (so position is NEVER unprotected even for 1ms)
+    new_oid, err = _place_native_sl(sym, rec["side"], new_sl_price, meta)
+    if err or not new_oid:
+        return False, err
+    old_oid = rec.get("orderId")
+    if old_oid:
+        _request("DELETE", "/fapi/v1/order", params={"symbol": sym, "orderId": old_oid}, auth=True)
+    rec["orderId"] = new_oid
+    rec["last_sl"] = new_sl_price
+    rec["last_ts"] = now
+    return True, ""
+
+
+def mirror_trade_to_binance(
+    symbol: str,
+    action: str,  # "buy" | "short" | "sell" | "cover"
+    price: float,
+    sl_price: Optional[float] = None,
+    quant_score: Optional[int] = None,
+    atr_pct: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """Guarded live execution mirror on Binance USDT-M Perpetual Futures."""
+    with _CFG_LOCK:
+        if not BINANCE_CFG["live_enabled"]:
+            return False, "幣安目前為唯讀模式（未啟用實盤）"
+        today = time.strftime("%Y-%m-%d")
+        if BINANCE_CFG["daily_pnl_date"] != today:
+            BINANCE_CFG["daily_pnl_date"] = today
+            BINANCE_CFG["daily_realized_pnl_usdt"] = 0.0
+        if action in ("buy", "short") and BINANCE_CFG["daily_realized_pnl_usdt"] <= BINANCE_CFG["daily_loss_limit_usdt"]:
+            return False, f"觸發幣安單日虧損熔斷 ({BINANCE_CFG['daily_realized_pnl_usdt']:.2f} <= {BINANCE_CFG['daily_loss_limit_usdt']:.2f} USDT)"
+        order_usdt = min(float(BINANCE_CFG["order_usdt"]), float(BINANCE_CFG["max_order_usdt"]), 50.0)
+        max_pos = int(BINANCE_CFG["max_positions"])
+        auto_lev = bool(BINANCE_CFG.get("auto_leverage", True))
+        manual_lev = max(1, min(3, int(BINANCE_CFG["leverage"])))
+        place_sl = bool(BINANCE_CFG["place_native_sl"])
+
+    sym = (symbol or "").upper().strip()
+    meta = get_futures_symbols().get(sym)
+    if not meta:
+        return False, f"幣安合約未上架 {sym}，已略過"
+
+    if action in ("buy", "short"):
+        open_pos, pos_err = get_open_futures_positions()
+        if pos_err:
+            return False, f"查詢幣安持倉失敗，安全略過開倉: {pos_err}"
+        if len(open_pos) >= max_pos:
+            return False, f"已達幣安最大持倉上限 ({len(open_pos)}/{max_pos})"
+        if any(p["symbol"] == sym for p in open_pos):
+            return False, f"幣安已持有 {sym}，避免重複開倉"
+
+        if auto_lev:
+            lev, lev_note = choose_optimal_leverage(sym, quant_score, atr_pct)
+        else:
+            lev, lev_note = manual_lev, f"手動{manual_lev}x"
+        _ensure_isolated_and_leverage(sym, lev)
+
+        notional = order_usdt * lev
+        if notional < meta["min_notional"]:
+            return False, f"{sym} 最小名目金額 {meta['min_notional']} USDT 超出 {notional:.1f} USDT 安全預算，已跳過"
+        qty_raw = notional / price if price > 0 else 0.0
+        qty_str = _round_step(qty_raw, meta["step_size"])
+        if float(qty_str) < meta["min_qty"] or float(qty_str) <= 0:
+            return False, f"{sym} 計算下單量 {qty_str} 低於最小下單量 {meta['min_qty']}，已跳過"
+
+        side = "BUY" if action == "buy" else "SELL"
+        res, err = _request(
+            "POST",
+            "/fapi/v1/order",
+            params={
+                "symbol": sym,
+                "side": side,
+                "type": "MARKET",
+                "quantity": qty_str,
+            },
+            auth=True,
+        )
+        _audit("LIVE_OPEN", {"symbol": sym, "side": side, "qty": qty_str, "lev": lev, "notional": notional, "ok": not err, "err": err})
+        if err:
+            return False, f"幣安開倉失敗: {err}"
+
+        if place_sl and sl_price and sl_price > 0:
+            sl_side = "SELL" if action == "buy" else "BUY"
+            oid, _ = _place_native_sl(sym, sl_side, sl_price, meta)
+            if oid:
+                _ACTIVE_SL_ORDERS[sym] = {"orderId": oid, "last_sl": sl_price, "last_ts": time.time(), "side": sl_side}
+        return True, f"幣安實盤已{('做多' if action=='buy' else '做空')} {sym} x {qty_str} ({lev_note} / ~{notional:.1f} USDT)"
+
+    elif action in ("sell", "cover"):
+        open_pos, pos_err = get_open_futures_positions()
+        if pos_err:
+            return False, f"查詢幣安持倉失敗: {pos_err}"
+        target = next((p for p in open_pos if p["symbol"] == sym), None)
+        if not target:
+            _ACTIVE_SL_ORDERS.pop(sym, None)
+            return False, f"幣安無 {sym} 持倉"
+        qty_str = _round_step(target["size"], meta["step_size"])
+        close_side = "SELL" if target["side"] == "LONG" else "BUY"
+        res, err = _request(
+            "POST",
+            "/fapi/v1/order",
+            params={
+                "symbol": sym,
+                "side": close_side,
+                "type": "MARKET",
+                "quantity": qty_str,
+                "reduceOnly": "true",
+            },
+            auth=True,
+        )
+        _audit("LIVE_CLOSE", {"symbol": sym, "side": close_side, "qty": qty_str, "ok": not err, "err": err})
+        if err:
+            return False, f"幣安平倉失敗: {err}"
+        # Cancel leftover native SL orders cleanly
+        _ACTIVE_SL_ORDERS.pop(sym, None)
+        _request("DELETE", "/fapi/v1/allOpenOrders", params={"symbol": sym}, auth=True)
+        return True, f"幣安實盤已平倉 {sym} x {qty_str}"
+
+    return False, f"不支援的動作: {action}"

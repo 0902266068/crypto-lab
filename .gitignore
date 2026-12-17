@@ -10,6 +10,7 @@ data/ai_memory.json
 data/ai_memory.json.bak
 data/training_dataset.jsonl
 data/pionex_audit.log
+data/binance_audit.log
 data/pionex_config.json
 data/server.log
 data/server.log.old

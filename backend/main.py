@@ -14,6 +14,7 @@ from backend.market_data import fetch_ohlcv, get_symbols, to_tradingview_symbol
 from backend.analysis import compute_indicators, build_analysis_summary, run_backtest, learn_fibonacci_stats, detect_trend
 from backend.paper_trader import load_state, reset_account, execute_paper_trade, update_trade_note, update_position_meta, TRADE_LOCK
 from backend import pionex_client
+from backend import binance_client
 from backend.llm_trader import (
     fetch_market_news, ask_freellmapi_decision, evaluate_news_credibility_fallback,
     ask_ollama_gate, load_ai_memory, reflect_on_trades, reflect_and_learn_async,
@@ -1251,6 +1252,16 @@ def _apply_scan(req: ScanAllRequest, rows):
                 init_tp = round(q_tp_px or fib_236 or (price * 1.05), 10)
                 state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
                 actions_taken.append(f"做多 {sym} @ {price} (${buy_amt:.0f})")
+                if r["market"] == "crypto" and binance_client.BINANCE_CFG.get("live_enabled"):
+                    try:
+                        ok_bn, msg_bn = binance_client.mirror_trade_to_binance(
+                            sym, "buy", price, sl_price=init_sl,
+                            quant_score=r.get("quant_score"), atr_pct=r.get("atr_pct"),
+                        )
+                        if ok_bn:
+                            actions_taken.append(msg_bn)
+                    except Exception:
+                        pass
                 if r["market"] == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
                     try:
                         ok_px, msg_px = pionex_client.mirror_trade_to_pionex(
@@ -1274,6 +1285,16 @@ def _apply_scan(req: ScanAllRequest, rows):
                 init_tp = round(q_tp_px or fb_236 or (price * 0.95), 10)
                 state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
                 actions_taken.append(f"做空 {sym} @ {price} (${short_amt:.0f})")
+                if r["market"] == "crypto" and binance_client.BINANCE_CFG.get("live_enabled"):
+                    try:
+                        ok_bn, msg_bn = binance_client.mirror_trade_to_binance(
+                            sym, "short", price, sl_price=init_sl,
+                            quant_score=r.get("quant_score"), atr_pct=r.get("atr_pct"),
+                        )
+                        if ok_bn:
+                            actions_taken.append(msg_bn)
+                    except Exception:
+                        pass
                 if r["market"] == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
                     try:
                         ok_px, msg_px = pionex_client.mirror_trade_to_pionex(
@@ -1291,6 +1312,13 @@ def _apply_scan(req: ScanAllRequest, rows):
                 note=f"[AI斐波平多] {reason}",
             )
             actions_taken.append(f"平多 {sym} @ {price}")
+            if r["market"] == "crypto" and binance_client.BINANCE_CFG.get("live_enabled"):
+                try:
+                    ok_bn, msg_bn = binance_client.mirror_trade_to_binance(sym, "sell", price)
+                    if ok_bn:
+                        actions_taken.append(msg_bn)
+                except Exception:
+                    pass
             if r["market"] == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
                 try:
                     ok_px, msg_px = pionex_client.mirror_trade_to_pionex(sym, "sell", price)
@@ -1311,6 +1339,13 @@ def _apply_scan(req: ScanAllRequest, rows):
                 note=f"[AI斐波平空] {reason}",
             )
             actions_taken.append(f"平空 {sym} @ {price}")
+            if r["market"] == "crypto" and binance_client.BINANCE_CFG.get("live_enabled"):
+                try:
+                    ok_bn, msg_bn = binance_client.mirror_trade_to_binance(sym, "cover", price)
+                    if ok_bn:
+                        actions_taken.append(msg_bn)
+                except Exception:
+                    pass
             if r["market"] == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
                 try:
                     ok_px, msg_px = pionex_client.mirror_trade_to_pionex(sym, "cover", price)
@@ -1507,6 +1542,12 @@ def _handle_ws_tick(sym: str, price: float):
                 trailing_active=tr["trailing_active"],
                 locked_pnl_pct=tr["locked_pnl_pct"],
             )
+            if tr["trailing_active"] and new_sl and binance_client.BINANCE_CFG.get("live_enabled"):
+                threading.Thread(
+                    target=binance_client.sync_binance_trailing_sl,
+                    args=(sym, new_sl),
+                    daemon=True,
+                ).start()
             if tr["trailing_active"] and new_sl and pionex_client.PIONEX_CFG.get("live_enabled"):
                 threading.Thread(
                     target=pionex_client.sync_pionex_trailing_sl,
@@ -1746,6 +1787,11 @@ def _patrol_single_position(sym: str, pos: Dict[str, Any], state: Dict[str, Any]
                         note=f"[AI自主巡檢{lbl}] {thought}",
                     )
                     act_txt = f"AI自主{lbl} {sym} @ {price}（{thought}）"
+                    if mkt == "crypto" and binance_client.BINANCE_CFG.get("live_enabled"):
+                        try:
+                            binance_client.mirror_trade_to_binance(sym, close_side, price)
+                        except Exception:
+                            pass
                     if mkt == "crypto" and pionex_client.PIONEX_CFG.get("live_enabled"):
                         try:
                             pionex_client.mirror_trade_to_pionex(sym, close_side, price)
@@ -2034,6 +2080,37 @@ def api_pionex_test(request: Request):
 def api_pionex_config(req: PionexConfigRequest, request: Request):
     _require_localhost(request)
     st, err = pionex_client.update_config(
+        live_enabled=req.live_enabled,
+        confirm=req.confirm,
+        order_usdt=req.order_usdt,
+        max_positions=req.max_positions,
+        auto_leverage=req.auto_leverage,
+        leverage=req.leverage,
+        daily_loss_limit_usdt=req.daily_loss_limit_usdt,
+        place_native_sl=req.place_native_sl,
+    )
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    return st
+
+
+# --- Binance USDT-M Perpetual Futures Live API (localhost-only, default read-only) ---
+@app.get("/api/binance/status")
+def api_binance_status(request: Request):
+    _require_localhost(request)
+    return binance_client.get_status()
+
+
+@app.post("/api/binance/test")
+def api_binance_test(request: Request):
+    _require_localhost(request)
+    return binance_client.test_connection_and_balances()
+
+
+@app.post("/api/binance/config")
+def api_binance_config(req: PionexConfigRequest, request: Request):
+    _require_localhost(request)
+    st, err = binance_client.update_config(
         live_enabled=req.live_enabled,
         confirm=req.confirm,
         order_usdt=req.order_usdt,

@@ -289,8 +289,8 @@ def update_config(
 
         if live_enabled is not None:
             if live_enabled:
-                if confirm != "CONFIRM_LIVE_PIONEX":
-                    return get_status(), "啟用實盤必須輸入確認碼 CONFIRM_LIVE_PIONEX"
+                if (confirm or "").strip().lower() not in ("yes", "y", "confirm_live_pionex"):
+                    return get_status(), "啟用實盤請輸入 yes 確認"
                 if not PIONEX_CFG["auth_verified"]:
                     return get_status(), "請先點擊「測試派網連線」驗證 API 金鑰與權限成功後，才能啟用實盤！"
                 PIONEX_CFG["live_enabled"] = True

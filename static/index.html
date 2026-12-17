@@ -1635,8 +1635,8 @@
       const turnOn = !_pxLive;
       let confirmCode = "";
       if (turnOn) {
-        confirmCode = prompt("⚠️ 即將啟用派網真金白銀永續合約跟單！\n請確認已先測試連線且 API 未開啟提幣權限。\n輸入 CONFIRM_LIVE_PIONEX 以確認啟用：", "");
-        if (confirmCode !== "CONFIRM_LIVE_PIONEX") return;
+        confirmCode = prompt("⚠️ 即將啟用派網真金白銀永續合約跟單！\n請確認 API 未開啟提幣權限，輸入 yes 以確認啟用：", "yes");
+        if (!confirmCode || confirmCode.trim().toLowerCase() !== "yes") return;
       }
       const res = await fetch("/api/pionex/config", {
         method: "POST", headers: { "Content-Type": "application/json" },

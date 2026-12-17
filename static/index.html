@@ -1423,7 +1423,7 @@
           : "";
         const aiNote = p.ai_review
           ? `<div style="color:#7dd3fc; font-size:11.5px; margin-left:14px;">🤖 AI 自主巡檢：${p.ai_review}</div>`
-          : `<div style="color:var(--muted); font-size:11px; margin-left:14px;">🤖 秒級移動監控 ＋ 每 30 秒 AI 平行巡檢中</div>`;
+          : `<div style="color:var(--muted); font-size:11px; margin-left:14px;">⚡ 毫秒級自主巡檢(BookTicker &lt;1ms) ＋ 異動0.35%／15秒 AI 深度巡檢中</div>`;
         return `<div style="background:rgba(30,41,59,0.55); border:1px solid var(--border); border-radius:6px; padding:5px 8px; margin-bottom:4px;">${sideTag} <b>${sym}</b>：${Number(p.qty).toFixed(5)}｜均價 ${Number(p.avg_price).toFixed(4)} / 現價 ${Number(liveP).toFixed(4)}｜<b class="${cls}">${sign}${upnl.toFixed(2)} (${sign}${upnlPct.toFixed(2)}%)</b>｜<span style="color:#fbbf24;">${slTxt} / ${tpTxt}${peakTxt}</span>${trailBadge}${pyrBadge}${aiNote}</div>`;
       });
       document.getElementById("paper-positions").innerHTML = htmlParts.length ? htmlParts.join("") : "無";
@@ -1783,14 +1783,17 @@
         const riskTag = s.circuit_breaker_active
           ? `🚨 單日熔斷啟動(今日${s.daily_pnl_pct}%)｜`
           : `🛡️ 機構風控(門檻${s.min_quant_score ?? 70}分｜持倉${s.open_positions_count ?? 0}/${s.max_positions ?? 4}｜今日${(s.daily_pnl_pct ?? 0) >= 0 ? "+" : ""}${s.daily_pnl_pct ?? 0}%)｜`;
+        const mp = s.ms_patrol || {};
+        const msTag = mp.connected
+          ? `⚡ 毫秒巡檢(${mp.latency_ms ?? 0}ms / ${mp.ticks ?? 0}筆)｜`
+          : (s.ws_connected ? `🟢 秒級監控(${s.ws_ticks}筆)｜` : "");
         if (s.errors && s.errors.length) {
           stEl.textContent = `${aiTag}⚠️ ${s.errors[0]}`;
         } else if (s.recent_actions && s.recent_actions.length) {
           const a = s.recent_actions[0];
-          const wsTag = s.ws_connected ? `🟢 秒級監控(${s.ws_ticks}筆)｜` : "";
-          stEl.textContent = `${aiTag}${riskTag}${wsTag}✅ ${new Date(a.time * 1000).toLocaleTimeString("zh-TW")} ${a.text}`;
-        } else if (s.enabled && s.ws_connected) {
-          stEl.textContent = `${aiTag}${riskTag}🟢 秒級監控中（${s.ws_ticks}筆報價｜4H結構每${s.crypto_sec}秒同步）`;
+          stEl.textContent = `${aiTag}${riskTag}${msTag}✅ ${new Date(a.time * 1000).toLocaleTimeString("zh-TW")} ${a.text}`;
+        } else if (s.enabled && (mp.connected || s.ws_connected)) {
+          stEl.textContent = `${aiTag}${riskTag}${msTag}4H結構每${s.crypto_sec}秒同步`;
         } else if (s.enabled && s.crypto_last_run) {
           stEl.textContent = `${aiTag}${riskTag}監控中（最近檢查 ${new Date(s.crypto_last_run * 1000).toLocaleTimeString("zh-TW")}）`;
         }

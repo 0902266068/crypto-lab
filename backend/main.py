@@ -1481,11 +1481,15 @@ AUTO_STATUS: Dict[str, Any] = {
     "crypto": {"last_run": None, "error": ""},
     "stock": {"last_run": None, "error": ""},
     "ws": {"connected": False, "ticks": 0, "last_tick": None, "error": ""},
+    "ms_patrol": {"connected": False, "ticks": 0, "last_ms": 0, "latency_ms": 0.0, "watched": [], "error": ""},
     "recent_actions": [],
 }
 _CRYPTO_SNAPSHOT: Dict[str, Dict[str, Any]] = {}
 _SNAP_LOCK = threading.Lock()
-_TICK_HISTORY: Dict[str, list] = {}  # sym -> list of (ts, price) over last 20s for sub-second flash-move detection
+_TICK_HISTORY: Dict[str, list] = {}  # sym -> list of (ts, price) over last 20s for millisecond flash-move detection
+_MS_PRICES: Dict[str, float] = {}  # sym -> latest millisecond mid-price from @bookTicker
+_MS_CLOSE_INFLIGHT: set = set()
+_MS_CLOSE_LOCK = threading.Lock()
 
 
 def _try_pyramid_scale_in(sym: str, pos: Dict[str, Any], price: float, snap: Dict[str, Any] | None = None) -> Optional[str]:
@@ -1584,9 +1588,228 @@ _WS_INFLIGHT: set = set()
 _WS_INFLIGHT_LOCK = threading.Lock()
 
 
+def _ms_instant_close_position(sym: str, pos_side: str, price: float, reason: str) -> None:
+    """Zero-wait millisecond execution close for held positions (bypasses slow full-scan lock)."""
+    with _MS_CLOSE_LOCK:
+        if sym in _MS_CLOSE_INFLIGHT:
+            return
+        _MS_CLOSE_INFLIGHT.add(sym)
+
+    def _exec():
+        try:
+            close_side = "cover" if pos_side == "short" else "sell"
+            lbl = "平空" if pos_side == "short" else "平多"
+            with TRADE_LOCK:
+                cur_st = load_state()
+                cur_pos = (cur_st.get("positions") or {}).get(sym)
+                if not cur_pos or float(cur_pos.get("qty") or 0) <= 0:
+                    return
+                mkt = cur_pos.get("market") or ("crypto" if sym.endswith("USDT") else "us")
+                cur_st = execute_paper_trade(
+                    market=mkt,
+                    symbol=sym,
+                    side=close_side,
+                    price=price,
+                    amount=float(cur_pos["qty"]) * price,
+                    note=f"[⚡毫秒自主巡檢{lbl}] {reason}",
+                )
+            acts = [f"⚡毫秒{lbl} {sym} @ {price}（{reason}）"]
+            if mkt == "crypto" and binance_client.BINANCE_CFG.get("live_enabled"):
+                try:
+                    ok_bn, msg_bn = binance_client.mirror_trade_to_binance(sym, close_side, price)
+                    if ok_bn:
+                        acts.append(msg_bn)
+                except Exception:
+                    pass
+            _record_actions(acts)
+            reflect_and_learn_async(
+                cur_st.get("trades", []),
+                AUTO_CFG.get("ollama_model") or "crypto-trader-ai:latest",
+                LIVE_NEWS_STATE.get("headlines"),
+                LIVE_NEWS_STATE.get("fxh", ""),
+            )
+        except Exception as e:
+            print(f"[ms-close] {sym} error: {e}")
+        finally:
+            with _MS_CLOSE_LOCK:
+                _MS_CLOSE_INFLIGHT.discard(sym)
+
+    threading.Thread(target=_exec, daemon=True, name=f"ms-close-{sym}").start()
+
+
+def _ms_patrol_tick(sym: str, price: float, event_ms: int = 0) -> None:
+    """Layer-1 Deterministic Millisecond Autonomous Position Patrol (< 1ms per tick, zero LLM delay).
+    Runs on EVERY Binance Futures @bookTicker tick (~10-50ms) for all held crypto positions.
+    """
+    if not AUTO_CFG["enabled"] or price <= 0:
+        return
+    t0 = time.perf_counter()
+    _MS_PRICES[sym] = price
+    state = load_state()
+    pos = (state.get("positions") or {}).get(sym)
+    if not pos or float(pos.get("qty") or 0) <= 0:
+        return
+
+    pos_side = pos.get("side", "long")
+    avg_p = float(pos.get("avg_price") or 0)
+    dyn_tp = pos.get("tp_price")
+    tr = _compute_trailing_state(pos, price)
+    pnl_pct, new_sl = tr["pnl_pct"], tr["sl_price"]
+
+    with _SNAP_LOCK:
+        snap = _CRYPTO_SNAPSHOT.get(sym) or {}
+    fib = snap.get("fibonacci") or {}
+    fib_236, fib_786 = fib.get("0.236"), fib.get("0.786")
+    fb = snap.get("fibonacci_bounce") or {}
+    fb_236, fb_786 = fb.get("0.236"), fb.get("0.786")
+
+    # 1. Millisecond 15s Flash-Move Velocity Reflex (catches sudden spikes/dumps in < 50ms!)
+    now_f = time.time()
+    hist = _TICK_HISTORY.setdefault(sym, [])
+    hist.append((now_f, price))
+    cutoff = now_f - 15.0
+    while hist and hist[0][0] < cutoff:
+        hist.pop(0)
+    if len(hist) >= 2 and hist[0][1] > 0:
+        vel_pct = (price - hist[0][1]) / hist[0][1] * 100.0
+        adverse_spike = (vel_pct >= 1.2 if pos_side == "short" else vel_pct <= -1.2)
+        if adverse_spike:
+            if pnl_pct >= 0.8:
+                _ms_instant_close_position(sym, pos_side, price, f"劇烈反向急衝({vel_pct:+.2f}%/15s)，毫秒瞬間鎖利 {pnl_pct:+.2f}%")
+                return
+            _trigger_event_patrol_async(sym)
+
+    # 2. Millisecond Ratcheting Trailing Breakeven + Live Binance STOP_MARKET Sync
+    old_peak = float(pos.get("peak_pnl_pct") or 0.0)
+    if (tr["peak_pnl"] >= old_peak + 0.10) or (tr["trailing_active"] and not pos.get("trailing_active")):
+        update_position_meta(
+            sym,
+            peak_pnl_pct=tr["peak_pnl"],
+            peak_price=tr["peak_price"],
+            sl_price=new_sl,
+            trailing_active=tr["trailing_active"],
+            locked_pnl_pct=tr["locked_pnl_pct"],
+        )
+        if tr["trailing_active"] and new_sl and binance_client.BINANCE_CFG.get("live_enabled"):
+            threading.Thread(target=binance_client.sync_binance_trailing_sl, args=(sym, new_sl), daemon=True).start()
+
+    # 3. Direct Millisecond Stop-Loss / Trailing Take-Profit / Target Close (zero scan-lock wait!)
+    close_reason = ""
+    if tr["hit_trailing"]:
+        close_reason = f"觸發自主移動停利線 {new_sl:.6g}（最高 +{tr['peak_pnl']:.2f}% → 落袋 {pnl_pct:+.2f}%）"
+    elif pos_side == "short":
+        if new_sl and price >= new_sl:
+            close_reason = f"觸及空單硬停損線 {new_sl:.6g}（{pnl_pct:+.2f}%）"
+        elif pnl_pct <= -3.5:
+            close_reason = f"觸及 -3.5% 風控止損上限（{pnl_pct:+.2f}%）"
+        elif fb_786 and price > fb_786 * 1.005 and pnl_pct <= -1.5:
+            close_reason = f"突破空單斐波 0.786 結構止損（{pnl_pct:+.2f}%）"
+        elif not tr["trailing_active"] and pnl_pct >= 1.5 and ((dyn_tp and price <= dyn_tp) or (fb_236 and price <= fb_236)):
+            close_reason = f"達標空單目標停利位（{pnl_pct:+.2f}%）"
+    else:
+        if new_sl and price <= new_sl:
+            close_reason = f"觸及多單硬停損線 {new_sl:.6g}（{pnl_pct:+.2f}%）"
+        elif pnl_pct <= -3.5:
+            close_reason = f"觸及 -3.5% 風控止損上限（{pnl_pct:+.2f}%）"
+        elif fib_786 and price < fib_786 * 0.995 and pnl_pct <= -1.5:
+            close_reason = f"跌破多單斐波 0.786 結構止損（{pnl_pct:+.2f}%）"
+        elif not tr["trailing_active"] and pnl_pct >= 1.5 and ((dyn_tp and price >= dyn_tp) or (fib_236 and price >= fib_236)):
+            close_reason = f"達標多單目標停利位（{pnl_pct:+.2f}%）"
+
+    if close_reason:
+        _ms_instant_close_position(sym, pos_side, price, close_reason)
+        return
+
+    # 4. Millisecond Professional Pyramiding (滾倉加碼) when profit hits +2.0% / +4.2%
+    if AUTO_CFG.get("pyramid_enabled", True) and pnl_pct >= 2.0 and int(pos.get("pyramid_count") or 0) < 2:
+        pyr_act = _try_pyramid_scale_in(sym, pos, price, snap or None)
+        if pyr_act:
+            _record_actions([pyr_act])
+
+    # 5. Event-Driven Fast AI Deep Research Patrol whenever position moves >= 0.35% since last AI check!
+    last_ai_pnl = pos.get("ai_review_pnl")
+    if last_ai_pnl is not None and abs(pnl_pct - float(last_ai_pnl)) >= 0.35:
+        _trigger_event_patrol_async(sym)
+
+    AUTO_STATUS["ms_patrol"]["ticks"] += 1
+    AUTO_STATUS["ms_patrol"]["last_ms"] = event_ms or int(time.time() * 1000)
+    AUTO_STATUS["ms_patrol"]["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+
+
+def _position_ms_ws_loop():
+    """Dedicated Millisecond Binance Futures @bookTicker WebSocket for ALL held positions (paper + Binance live).
+    Dynamically re-subscribes within 1s whenever new positions open or close.
+    """
+    import asyncio, json, websockets
+
+    def _get_watched_syms() -> list:
+        syms = set()
+        st = load_state()
+        for sym, p in (st.get("positions") or {}).items():
+            if float(p.get("qty") or 0) > 0 and (p.get("market") == "crypto" or sym.endswith("USDT")):
+                syms.add(sym.upper())
+        try:
+            bn_snap = binance_client.get_live_snapshot()
+            for bp in (bn_snap.get("futures_positions") or []):
+                s = str(bp.get("symbol") or "").upper()
+                if s.endswith("USDT"):
+                    syms.add(s)
+        except Exception:
+            pass
+        return sorted(syms)
+
+    async def _run():
+        while not _AUTO_STOP.is_set():
+            watched = _get_watched_syms()
+            AUTO_STATUS["ms_patrol"]["watched"] = watched
+            if not watched:
+                AUTO_STATUS["ms_patrol"]["connected"] = False
+                await asyncio.sleep(1.0)
+                continue
+            streams = "/".join(f"{s.lower()}@bookTicker" for s in watched)
+            url = f"wss://fstream.binance.com/stream?streams={streams}"
+            try:
+                async with websockets.connect(url, ping_interval=20, ping_timeout=20) as ws:
+                    AUTO_STATUS["ms_patrol"]["connected"] = True
+                    AUTO_STATUS["ms_patrol"]["error"] = ""
+                    last_check = time.time()
+                    while not _AUTO_STOP.is_set():
+                        now = time.time()
+                        if now - last_check >= 2.0:
+                            last_check = now
+                            cur = _get_watched_syms()
+                            if cur != watched:
+                                break  # immediately reconnect with updated held symbols
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=1.5)
+                        except asyncio.TimeoutError:
+                            continue
+                        msg = json.loads(raw)
+                        d = msg.get("data") or {}
+                        sym = str(d.get("s") or "").upper()
+                        b = float(d.get("b") or 0)
+                        a = float(d.get("a") or 0)
+                        mid = (b + a) / 2.0 if (b > 0 and a > 0) else (b or a)
+                        ev_ms = int(d.get("E") or int(time.time() * 1000))
+                        if sym and mid > 0:
+                            _ms_patrol_tick(sym, mid, ev_ms)
+            except Exception as e:
+                AUTO_STATUS["ms_patrol"]["connected"] = False
+                AUTO_STATUS["ms_patrol"]["error"] = str(e)[:100]
+                await asyncio.sleep(2.0)
+
+    asyncio.run(_run())
+
+
 def _handle_ws_tick(sym: str, price: float):
-    """Sub-second local price monitor: reacts immediately when live price crosses Long/Short Fib SL/TP or entry zone."""
+    """Sub-second local price monitor: held positions run at 0ms via _ms_patrol_tick; entries throttled 0.5s."""
     if not AUTO_CFG["enabled"]:
+        return
+    # Held positions ALWAYS get zero-throttle millisecond patrol immediately!
+    state = load_state()
+    pos = state.get("positions", {}).get(sym)
+    if pos and pos.get("qty", 0) > 0:
+        _ms_patrol_tick(sym, price)
         return
     now_t = time.time()
     if now_t - _WS_LAST_PROC.get(sym, 0.0) < 0.5:
@@ -1606,89 +1829,8 @@ def _handle_ws_tick(sym: str, price: float):
     fb_500 = fb.get("0.5")
     fb_786 = fb.get("0.786")
 
-    # Fast check without locking unless a trigger is actually hit
-    state = load_state()
-    pos = state.get("positions", {}).get(sym)
-    pos_side = (pos or {}).get("side", "long")
     should_trigger = False
-    if pos and pos.get("qty", 0) > 0:
-        avg_p = float(pos.get("avg_price") or 0)
-        dyn_tp = pos.get("tp_price")
-        tr = _compute_trailing_state(pos, price)
-        pnl_pct, new_sl = tr["pnl_pct"], tr["sl_price"]
-
-        # 1. Sub-second 15s Flash-Move Velocity Reflex (catches violent pumps/dumps within 1 second!)
-        now_f = time.time()
-        hist = _TICK_HISTORY.setdefault(sym, [])
-        hist.append((now_f, price))
-        cutoff = now_f - 15.0
-        while hist and hist[0][0] < cutoff:
-            hist.pop(0)
-        if len(hist) >= 2 and hist[0][1] > 0:
-            vel_pct = (price - hist[0][1]) / hist[0][1] * 100.0
-            adverse_spike = (vel_pct >= 1.4 if pos_side == "short" else vel_pct <= -1.4)
-            if adverse_spike:
-                # Instant reflex: if currently in >= +0.8% profit during an adverse flash spike, lock profit immediately!
-                if pnl_pct >= 0.8:
-                    tight_sl = round(price * (1.001 if pos_side == "short" else 0.999), 10)
-                    update_position_meta(sym, sl_price=tight_sl, trailing_active=True, ai_review=f"⚡秒級劇烈反向波動({vel_pct:+.2f}%/15s)，瞬間鎖利保護")
-                    should_trigger = True
-                else:
-                    _trigger_event_patrol_async(sym)
-
-        # 2. Sub-second ratcheting trailing SL/TP update
-        old_peak = float(pos.get("peak_pnl_pct") or 0.0)
-        if (tr["peak_pnl"] >= old_peak + 0.15) or (tr["trailing_active"] and not pos.get("trailing_active")):
-            update_position_meta(
-                sym,
-                peak_pnl_pct=tr["peak_pnl"],
-                peak_price=tr["peak_price"],
-                sl_price=new_sl,
-                trailing_active=tr["trailing_active"],
-                locked_pnl_pct=tr["locked_pnl_pct"],
-            )
-            if tr["trailing_active"] and new_sl and binance_client.BINANCE_CFG.get("live_enabled"):
-                threading.Thread(
-                    target=binance_client.sync_binance_trailing_sl,
-                    args=(sym, new_sl),
-                    daemon=True,
-                ).start()
-            if tr["trailing_active"] and new_sl and pionex_client.PIONEX_CFG.get("live_enabled"):
-                threading.Thread(
-                    target=pionex_client.sync_pionex_trailing_sl,
-                    args=(sym, new_sl),
-                    daemon=True,
-                ).start()
-
-        # 3. Sub-second Professional Pyramiding (滾倉加碼) when profit hits +2.0% / +4.2%
-        if not should_trigger and AUTO_CFG.get("pyramid_enabled", True) and pnl_pct >= 2.0 and int(pos.get("pyramid_count") or 0) < 2:
-            pyr_act = _try_pyramid_scale_in(sym, pos, price, snap)
-            if pyr_act:
-                _record_actions([pyr_act])
-
-        # 4. Event-driven instant AI patrol whenever position moves >= 0.7% since last AI check!
-        last_ai_pnl = pos.get("ai_review_pnl")
-        if last_ai_pnl is not None and abs(pnl_pct - float(last_ai_pnl)) >= 0.7:
-            _trigger_event_patrol_async(sym)
-        if pos_side == "short":
-            if (
-                tr["hit_trailing"]
-                or (not tr["trailing_active"] and pnl_pct >= 1.5 and ((dyn_tp and price <= dyn_tp) or (fb_236 and price <= fb_236)))
-                or (new_sl and price >= new_sl)
-                or (fb_786 and price > fb_786 * 1.005 and pnl_pct <= -1.5)
-                or pnl_pct <= -3.5
-            ):
-                should_trigger = True
-        else:
-            if (
-                tr["hit_trailing"]
-                or (not tr["trailing_active"] and pnl_pct >= 1.5 and ((dyn_tp and price >= dyn_tp) or (fib_236 and price >= fib_236)))
-                or (new_sl and price <= new_sl)
-                or (fib_786 and price < fib_786 * 0.995 and pnl_pct <= -1.5)
-                or pnl_pct <= -3.5
-            ):
-                should_trigger = True
-    else:
+    if True:
         if state.get("cash", 0) >= min(float(AUTO_CFG["order_amount"]), 200.0):
             last_t = next((t for t in state.get("trades", []) if t.get("symbol") == sym), None)
             if not (last_t and (int(time.time()) - int(last_t.get("time", 0))) < 3600):
@@ -1854,7 +1996,13 @@ def _patrol_single_position(sym: str, pos: Dict[str, Any], state: Dict[str, Any]
     if not pos or float(pos.get("qty") or 0) <= 0:
         return None, None
     mkt = pos.get("market") or ("crypto" if sym.endswith("USDT") else "us")
-    row = _scan_one((mkt, sym, sym.replace("USDT", "")))
+    with _SNAP_LOCK:
+        cached = _CRYPTO_SNAPSHOT.get(sym) if mkt == "crypto" else None
+    if cached and not cached.get("error") and _MS_PRICES.get(sym):
+        row = dict(cached)
+        row["price"] = float(_MS_PRICES[sym])
+    else:
+        row = _scan_one((mkt, sym, sym.replace("USDT", "")))
     if row.get("error") or row.get("price") is None:
         return None, None
     price = float(row["price"])
@@ -1959,9 +2107,9 @@ def _patrol_open_positions_once():
 
 
 def _trigger_event_patrol_async(sym: str):
-    """Event-driven instant AI patrol when a held position moves >= 0.7% or hits a 15s flash spike."""
+    """Event-driven instant AI patrol when a held position moves >= 0.35% or hits a 15s flash spike (5s cooldown)."""
     now = time.time()
-    if now - _LAST_EVENT_PATROL.get(sym, 0.0) < 15.0:
+    if now - _LAST_EVENT_PATROL.get(sym, 0.0) < 5.0:
         return
     _LAST_EVENT_PATROL[sym] = now
     def _job():
@@ -1978,15 +2126,15 @@ def _trigger_event_patrol_async(sym: str):
 
 
 def _ai_position_patrol_loop():
-    """Every 30 seconds, autonomously research all open positions in parallel (0% local GPU load)."""
-    _AUTO_STOP.wait(10)
+    """Every 15 seconds, autonomously research all open positions in parallel (paired with <1ms BookTicker guard)."""
+    _AUTO_STOP.wait(6)
     while not _AUTO_STOP.is_set():
         if AUTO_CFG["enabled"]:
             try:
                 _patrol_open_positions_once()
             except Exception:
                 pass
-        _AUTO_STOP.wait(30)
+        _AUTO_STOP.wait(15)
 
 
 def _ai_learning_loop():
@@ -2010,6 +2158,7 @@ def _start_auto_threads():
     for kind in ("crypto", "stock"):
         threading.Thread(target=_auto_loop, args=(kind,), daemon=True, name=f"auto-{kind}").start()
     threading.Thread(target=_crypto_ws_loop, daemon=True, name="auto-crypto-ws").start()
+    threading.Thread(target=_position_ms_ws_loop, daemon=True, name="auto-ms-patrol-ws").start()
     threading.Thread(target=_live_news_loop, daemon=True, name="auto-live-news").start()
     threading.Thread(target=_ai_position_patrol_loop, daemon=True, name="auto-ai-patrol").start()
     threading.Thread(target=_ai_learning_loop, daemon=True, name="auto-ai-learning").start()
@@ -2048,6 +2197,7 @@ def api_auto_status():
         "ws_connected": AUTO_STATUS["ws"]["connected"],
         "ws_ticks": AUTO_STATUS["ws"]["ticks"],
         "ws_last_tick": AUTO_STATUS["ws"]["last_tick"],
+        "ms_patrol": AUTO_STATUS["ms_patrol"],
         "errors": [e for e in (AUTO_STATUS["crypto"]["error"], AUTO_STATUS["stock"]["error"], AUTO_STATUS["ws"]["error"]) if e],
         "recent_actions": AUTO_STATUS["recent_actions"],
         "ai_engine": get_ai_engine_status(),

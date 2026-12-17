@@ -1,3 +1,6 @@
+import hashlib
+import hmac
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -5,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Optional
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import pandas as pd
@@ -29,11 +32,111 @@ async def lifespan(_app):
     # Background real-time auto-trader only runs under the real server (not in tests / plain imports)
     _AUTO_STOP.clear()
     _start_auto_threads()
+    if binance_client.get_status().get("configured"):
+        threading.Thread(target=binance_client.test_connection_and_balances, daemon=True, name="binance-boot-sync").start()
     yield
     _AUTO_STOP.set()
 
 
 app = FastAPI(title="Crypto & Stock Lab - 量化分析與模擬複盤系統", lifespan=lifespan)
+
+# --- Bank-Grade Remote Phone Read-Only PIN Gate (protects Cloudflare Tunnel / remote access) ---
+_REMOTE_ALLOWED_POSTS = {"/api/remote/login", "/api/backtest", "/api/ai/scan_all"}
+_REMOTE_COOKIE_NAME = "_cl_remote"
+
+
+def _get_remote_pin() -> str:
+    env_p = Path(__file__).resolve().parent.parent / ".env"
+    if env_p.exists():
+        for raw in env_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = raw.strip()
+            if ln.startswith("REMOTE_VIEW_PIN="):
+                return ln.split("=", 1)[1].strip().strip('"').strip("'")
+    return os.getenv("REMOTE_VIEW_PIN", "").strip()
+
+
+def _remote_cookie_token(pin: str) -> str:
+    return hmac.new(pin.encode("utf-8"), b"crypto-lab-remote-ro-v1", hashlib.sha256).hexdigest()
+
+
+def _is_remote_request(request: Request) -> bool:
+    if request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for"):
+        return True
+    host = (request.client.host if request.client else "") or ""
+    return host not in ("127.0.0.1", "::1", "localhost")
+
+
+def _is_remote_authenticated(request: Request) -> bool:
+    pin = _get_remote_pin()
+    if not pin:
+        return False
+    cookie_val = request.cookies.get(_REMOTE_COOKIE_NAME, "")
+    return bool(cookie_val) and hmac.compare_digest(cookie_val, _remote_cookie_token(pin))
+
+
+_REMOTE_PIN_HTML = """<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090e1a"><title>安全驗證｜全市場量化系統</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:"Segoe UI","Microsoft JhengHei",system-ui,sans-serif;background:#090e1a;color:#f1f5f9;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+  .box{width:100%;max-width:340px;background:#131c31;border:1px solid rgba(148,163,184,.25);border-radius:16px;padding:24px 20px;box-shadow:0 16px 40px rgba(0,0,0,.5);text-align:center}
+  h2{font-size:18px;color:#38bdf8;margin-bottom:6px}
+  p{font-size:12.5px;color:#94a3b8;margin-bottom:18px;line-height:1.5}
+  input{width:100%;font-size:24px;letter-spacing:8px;text-align:center;padding:12px;border-radius:10px;border:1px solid rgba(56,189,248,.4);background:#090e1a;color:#fff;margin-bottom:12px}
+  button{width:100%;padding:12px;font-size:15px;font-weight:700;border:none;border-radius:10px;background:linear-gradient(135deg,#38bdf8,#0ea5e9);color:#090e1a;cursor:pointer}
+  #err{color:#f87171;font-size:12.5px;margin-top:10px;min-height:18px}
+</style></head><body><div class="box">
+  <h2>🔐 遠端即時監看驗證</h2>
+  <p>手機唯讀模式（與家裡主機 100% 即時同步，禁止遠端下單或重置帳戶）</p>
+  <form id="f"><input id="pin" type="password" inputmode="numeric" maxlength="12" placeholder="輸入 PIN 碼" autofocus required />
+  <button type="submit">解鎖進入看盤</button></form><div id="err"></div>
+</div><script>
+document.getElementById("f").addEventListener("submit",async(e)=>{
+  e.preventDefault();const err=document.getElementById("err");err.textContent="驗證中...";
+  const r=await fetch("/api/remote/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pin:document.getElementById("pin").value})});
+  if(r.ok){location.reload();}else{const d=await r.json().catch(()=>({}));err.textContent=d.detail||"PIN 碼錯誤";}
+});
+</script></body></html>"""
+
+
+@app.middleware("http")
+async def remote_security_middleware(request: Request, call_next):
+    # Render cloud runs without REMOTE_VIEW_PIN and has no local .env keys
+    if not os.getenv("RENDER") and _is_remote_request(request):
+        path = request.url.path
+        method = request.method.upper()
+        if path == "/api/remote/login" and method == "POST":
+            return await call_next(request)
+        if not _is_remote_authenticated(request):
+            if path.startswith("/api/"):
+                return JSONResponse(status_code=401, content={"detail": "請先輸入手機存取 PIN 碼"})
+            return HTMLResponse(content=_REMOTE_PIN_HTML, status_code=200)
+        if method not in ("GET", "HEAD", "OPTIONS") and path not in _REMOTE_ALLOWED_POSTS:
+            return JSONResponse(status_code=403, content={"detail": "🛡️ 遠端手機唯讀保護：為確保資金安全，下單／風控修改／重置帳戶僅限家裡電腦本機操作"})
+    return await call_next(request)
+
+
+class RemoteLoginRequest(BaseModel):
+    pin: str = ""
+
+
+@app.post("/api/remote/login")
+def api_remote_login(req: RemoteLoginRequest):
+    pin = _get_remote_pin()
+    if not pin:
+        raise HTTPException(status_code=403, detail="尚未於本機 .env 設定 REMOTE_VIEW_PIN")
+    if not hmac.compare_digest((req.pin or "").strip(), pin):
+        raise HTTPException(status_code=401, detail="PIN 碼錯誤，請重新輸入")
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(
+        key=_REMOTE_COOKIE_NAME,
+        value=_remote_cookie_token(pin),
+        max_age=30 * 86400,
+        httponly=True,
+        samesite="lax",
+    )
+    return resp
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -663,7 +766,9 @@ def _run_scan(req: ScanAllRequest, watchlist=None):
 
 
 @app.post("/api/ai/scan_all")
-def api_ai_scan_all(req: ScanAllRequest):
+def api_ai_scan_all(req: ScanAllRequest, request: Request):
+    if not os.getenv("RENDER") and _is_remote_request(request):
+        req.auto_execute = False
     return _run_scan(req)
 
 
@@ -2044,9 +2149,16 @@ def api_ai_reflect_now():
 
 
 def _require_localhost(request: Request) -> None:
-    host = (request.client.host if request.client else "") or ""
-    if host not in ("127.0.0.1", "::1", "localhost"):
-        raise HTTPException(status_code=403, detail="資安限制：派網實盤 API 僅允許本機 (127.0.0.1) 存取")
+    if _is_remote_request(request):
+        raise HTTPException(status_code=403, detail="資安限制：實盤控制 API 僅允許家裡電腦本機 (127.0.0.1) 存取")
+
+
+def _require_localhost_or_remote_ro(request: Request) -> None:
+    if not _is_remote_request(request):
+        return
+    if _is_remote_authenticated(request):
+        return
+    raise HTTPException(status_code=403, detail="資安限制：請先完成遠端 PIN 碼驗證")
 
 
 class PionexConfigRequest(BaseModel):
@@ -2094,16 +2206,16 @@ def api_pionex_config(req: PionexConfigRequest, request: Request):
     return st
 
 
-# --- Binance USDT-M Perpetual Futures Live API (localhost-only, default read-only) ---
+# --- Binance USDT-M Perpetual Futures Live API (localhost write, authenticated remote read-only) ---
 @app.get("/api/binance/status")
 def api_binance_status(request: Request):
-    _require_localhost(request)
+    _require_localhost_or_remote_ro(request)
     return binance_client.get_status()
 
 
 @app.get("/api/binance/live")
 def api_binance_live(request: Request):
-    _require_localhost(request)
+    _require_localhost_or_remote_ro(request)
     binance_client.ensure_user_stream_started()
     return binance_client.get_live_snapshot()
 

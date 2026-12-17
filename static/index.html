@@ -626,8 +626,9 @@
           <div class="val" id="paper-equity" style="color:var(--accent);">2000</div>
         </div>
         <div class="paper-kpi-tile">
-          <div class="lbl">總盈虧</div>
+          <div class="lbl">總盈虧（已實現＋浮盈）</div>
           <div class="val" id="paper-total-pnl">0.00 (0.00%)</div>
+          <div id="paper-pnl-breakdown" style="font-size:10.5px; color:var(--muted); margin-top:2px; font-variant-numeric:tabular-nums;">浮盈 -- ｜ 已實現 --</div>
         </div>
         <div class="paper-kpi-tile">
           <div class="lbl">已實現勝率</div>
@@ -1389,6 +1390,7 @@
       const st = lastPaperState;
       const posEntries = Object.entries(st.positions || {});
       let totalPosVal = 0;
+      let totalUnrealized = 0;
       const htmlParts = posEntries.map(([sym, p]) => {
         const liveP = latestPrices[sym] || p.avg_price;
         const isShort = p.side === "short";
@@ -1404,6 +1406,7 @@
           upnlPct = p.avg_price > 0 ? ((liveP - p.avg_price) / p.avg_price * 100) : 0;
         }
         totalPosVal += val;
+        totalUnrealized += upnl;
         const cls = upnl >= 0 ? "up" : "down";
         const sign = upnl >= 0 ? "+" : "";
         const sideTag = isShort
@@ -1435,6 +1438,16 @@
       pnlEl.textContent = `${pnlSign}${totalPnl.toFixed(2)} (${pnlSign}${totalPnlPct.toFixed(2)}%)`;
       pnlEl.className = totalPnl >= 0 ? "up" : "down";
 
+      const bdEl = document.getElementById("paper-pnl-breakdown");
+      if (bdEl) {
+        const realizedNet = totalPnl - totalUnrealized;
+        const uSign = totalUnrealized >= 0 ? "+" : "";
+        const rSign = realizedNet >= 0 ? "+" : "";
+        const uCol = totalUnrealized >= 0 ? "#4ade80" : "#f87171";
+        const rCol = realizedNet >= 0 ? "#4ade80" : "#f87171";
+        bdEl.innerHTML = `浮盈 <b style="color:${uCol}">${uSign}${totalUnrealized.toFixed(2)}</b> ｜ 已實現 <b style="color:${rCol}">${rSign}${realizedNet.toFixed(2)}</b>`;
+      }
+
       const closed = (st.trades || []).filter(t => t.pnl !== null && t.pnl !== undefined);
       const wins = closed.filter(t => Number(t.pnl) > 0);
       const losses = closed.filter(t => Number(t.pnl) <= 0);
@@ -1451,11 +1464,16 @@
       }
     }
 
+    let _stockPricesLoadedOnce = false;
     function renderPaper(st) {
       lastPaperState = st;
       document.getElementById("paper-cash").textContent = Number(st.cash).toFixed(2);
       connectPortfolioStream(st.positions);
       updatePositionsLive();
+      if (!_stockPricesLoadedOnce) {
+        _stockPricesLoadedOnce = true;
+        refreshStockPositionPrices();
+      }
 
       const sideMeta = {
         buy: { cls: "badge-buy", txt: "做多" },
@@ -1892,8 +1910,8 @@
     setInterval(refreshAutoStatus, 2000);
     setInterval(() => scanAllMarkets(false), 60000);
 
-    // Background live price updater for held US/TW stock positions (every 10s)
-    setInterval(async () => {
+    // Background live price updater for held US/TW stock positions (immediate + every 10s)
+    async function refreshStockPositionPrices() {
       if (!lastPaperState || !lastPaperState.positions) return;
       const stockItems = Object.entries(lastPaperState.positions)
         .filter(([sym, p]) => p.market !== "crypto" && !sym.endsWith("USDT"))
@@ -1905,7 +1923,8 @@
         Object.entries(data.prices || {}).forEach(([sym, px]) => { latestPrices[sym] = px; });
         updatePositionsLive();
       } catch (_) {}
-    }, 10000);
+    }
+    setInterval(refreshStockPositionPrices, 10000);
 
     // Init
     let _histKBData = null;
@@ -2208,7 +2227,10 @@
           const st = await res.json();
           _pxConfigured = !!st.configured;
           renderPionexStatus(st, true);
-          if (st.configured) refreshPionexLive(false);
+          if (st.configured) {
+            await pollBinanceLiveRam();
+            if (!lastPionexData || !lastPionexData.ok) refreshPionexLive(false);
+          }
         }
       } catch (_) {}
     }

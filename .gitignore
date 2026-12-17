@@ -11,6 +11,9 @@ data/ai_memory.json.bak
 data/training_dataset.jsonl
 data/pionex_audit.log
 data/binance_audit.log
+data/binance_cfg.json
+data/tunnel.log
+tools/
 data/pionex_config.json
 data/server.log
 data/server.log.old

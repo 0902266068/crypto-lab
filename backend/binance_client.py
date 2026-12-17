@@ -35,6 +35,7 @@ BASE_URL = "https://fapi.binance.com"
 FSTREAM_WS_URL = "wss://fstream.binance.com/ws"
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 AUDIT_LOG = Path(__file__).resolve().parent.parent / "data" / "binance_audit.log"
+CFG_FILE = Path(__file__).resolve().parent.parent / "data" / "binance_cfg.json"
 
 _RATE_LOCK = threading.Lock()
 _LAST_REQ_TS = 0.0
@@ -81,6 +82,31 @@ BINANCE_CFG: Dict[str, Any] = {
     "daily_realized_pnl_usdt": 0.0,
     "daily_pnl_date": "",
 }
+
+
+def _load_persisted_risk_cfg() -> None:
+    """Restore user's saved non-secret risk limits (order_usdt, max_positions, etc.) on boot."""
+    try:
+        if CFG_FILE.exists():
+            saved = json.loads(CFG_FILE.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                for k in ("order_usdt", "max_order_usdt", "max_positions", "auto_leverage", "leverage", "daily_loss_limit_usdt", "place_native_sl"):
+                    if k in saved and saved[k] is not None:
+                        BINANCE_CFG[k] = saved[k]
+    except Exception:
+        pass
+
+
+def _save_persisted_risk_cfg() -> None:
+    try:
+        CFG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        out = {k: BINANCE_CFG[k] for k in ("order_usdt", "max_order_usdt", "max_positions", "auto_leverage", "leverage", "daily_loss_limit_usdt", "place_native_sl")}
+        CFG_FILE.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+_load_persisted_risk_cfg()
 
 
 def choose_optimal_leverage(symbol: str, quant_score: Optional[int] = None, atr_pct: Optional[float] = None) -> Tuple[int, str]:
@@ -297,6 +323,7 @@ def update_config(
             BINANCE_CFG["daily_loss_limit_usdt"] = round(min(-1.0, max(-50.0, -abs(val))), 2)
         if place_native_sl is not None:
             BINANCE_CFG["place_native_sl"] = bool(place_native_sl)
+        _save_persisted_risk_cfg()
 
         if live_enabled is not None:
             if live_enabled:

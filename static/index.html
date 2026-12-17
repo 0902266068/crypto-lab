@@ -679,7 +679,7 @@
         </div>
       </div>
       <div class="form-row" style="align-items:center; margin-bottom:8px;">
-        <div class="field"><label>單筆保證金 (USDT)</label><input id="px-order-usdt" type="number" min="5" max="50" step="1" value="15" style="width:92px;" /></div>
+        <div class="field"><label>單筆保證金 (USDT)</label><input id="px-order-usdt" type="number" min="5" max="50" step="any" value="15" style="width:92px;" /></div>
         <div class="field"><label>最大持倉檔數</label><input id="px-max-pos" type="number" min="1" max="5" value="2" style="width:76px;" /></div>
         <div class="field"><label>槓桿模式 (逐倉)</label>
           <select id="px-lev" style="width:168px;">
@@ -1718,7 +1718,7 @@
         btn.classList.toggle("active", !!s.enabled);
         btn.dataset.enabled = s.enabled ? "1" : "0";
         document.getElementById("gate-chk").checked = !!s.ai_gate;
-        if (s.ollama_model !== undefined) document.getElementById("gate-model").value = s.ollama_model || "";
+        if (s.ollama_model !== undefined && document.activeElement !== document.getElementById("gate-model")) document.getElementById("gate-model").value = s.ollama_model || "";
         if (s.trailing_enabled !== undefined) document.getElementById("trail-chk").checked = !!s.trailing_enabled;
         if (s.pyramid_enabled !== undefined) document.getElementById("pyr-chk").checked = !!s.pyramid_enabled;
         if (s.trailing_activate_pct !== undefined && document.activeElement !== document.getElementById("trail-act")) {
@@ -1964,7 +1964,23 @@
 
     let _pxLive = false;
     let _pxMaxPos = 2;
-    function renderPionexStatus(st) {
+    let _pxDirty = false;
+    ["px-order-usdt", "px-max-pos", "px-lev", "px-loss-lim", "px-native-sl"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener("input", () => {
+          _pxDirty = true;
+          const sb = document.getElementById("px-save-btn");
+          if (sb) sb.textContent = "💾 儲存風控上限 *";
+        });
+        el.addEventListener("change", () => {
+          _pxDirty = true;
+          const sb = document.getElementById("px-save-btn");
+          if (sb) sb.textContent = "💾 儲存風控上限 *";
+        });
+      }
+    });
+    function renderPionexStatus(st, syncInputs = false) {
       if (!st) return;
       _pxLive = !!st.live_enabled;
       if (st.max_positions) _pxMaxPos = st.max_positions;
@@ -1992,11 +2008,19 @@
         badge.style.color = "#cbd5e1";
         btn.textContent = "🔴 啟用幣安實盤跟單";
       }
-      if (st.order_usdt) document.getElementById("px-order-usdt").value = st.order_usdt;
-      if (st.max_positions) document.getElementById("px-max-pos").value = st.max_positions;
-      document.getElementById("px-lev").value = st.auto_leverage ? "auto" : String(st.leverage || 2);
-      if (st.daily_loss_limit_usdt) document.getElementById("px-loss-lim").value = st.daily_loss_limit_usdt;
-      document.getElementById("px-native-sl").checked = st.place_native_sl !== false;
+      if (syncInputs && !_pxDirty) {
+        const active = document.activeElement;
+        const ordEl = document.getElementById("px-order-usdt");
+        const maxEl = document.getElementById("px-max-pos");
+        const levEl = document.getElementById("px-lev");
+        const limEl = document.getElementById("px-loss-lim");
+        const slEl = document.getElementById("px-native-sl");
+        if (st.order_usdt && active !== ordEl) ordEl.value = st.order_usdt;
+        if (st.max_positions && active !== maxEl) maxEl.value = st.max_positions;
+        if (active !== levEl) levEl.value = st.auto_leverage ? "auto" : String(st.leverage || 2);
+        if (st.daily_loss_limit_usdt && active !== limEl) limEl.value = st.daily_loss_limit_usdt;
+        if (active !== slEl) slEl.checked = st.place_native_sl !== false;
+      }
     }
     function renderPionexLivePositions(d, isTick = false) {
       if (!d) return;
@@ -2150,7 +2174,7 @@
         if (res.ok) {
           const st = await res.json();
           _pxConfigured = !!st.configured;
-          renderPionexStatus(st);
+          renderPionexStatus(st, true);
           if (st.configured) refreshPionexLive(false);
         }
       } catch (_) {}
@@ -2179,7 +2203,10 @@
       });
       const d = await res.json();
       if (!res.ok) { alert(d.detail || "儲存失敗"); return; }
-      renderPionexStatus(d);
+      _pxDirty = false;
+      const sb = document.getElementById("px-save-btn");
+      if (sb) sb.textContent = "💾 儲存風控上限";
+      renderPionexStatus(d, true);
       const levTxt = d.auto_leverage ? "🤖 AI自動(1x~3x)" : `${d.leverage}x`;
       document.getElementById("px-info").textContent = `✅ 已更新幣安風控上限：單筆 ${d.order_usdt} USDT｜最多 ${d.max_positions} 檔｜${levTxt} 逐倉｜單日熔斷 ${d.daily_loss_limit_usdt} USDT。`;
     });

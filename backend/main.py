@@ -902,22 +902,33 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
             fib.get("0"), fib.get("0.236"), fib.get("0.5"), fib.get("0.618"), fib.get("0.786"), fib.get("1")
         )
         has_alpha_long = (r.get("alpha_side") == "long")
-        # Pillar 1: Natural Trading Trend + EMA50 Slope (25 pts)
+        # Pillar 1: Natural Trading Trend + EMA50 Slope + 4H Confirmed Reversal (25 pts)
+        confirmed_4h_bull = bool(
+            r.get("tv_st_dir") == 1
+            and (r.get("smc_bias") == "bullish" or r.get("smc_liq_sweep") == "bullish_sweep" or r.get("r123_bull"))
+            and (r.get("candle_bias") == "bullish" or r.get("tv_vwap_bias") == "bullish")
+        )
         if trend_dir == "up" or has_alpha_long:
             score += 25
             notes.append("EMA50多頭斜率" if has_alpha_long else "日線多頭")
+        elif confirmed_4h_bull:
+            score += 24
+            notes.append("4H趨勢翻多(Supertrend+SMC)")
         elif r.get("r123_bull"):
             score += 20
             notes.append("123多頭反轉")
         else:
-            veto = "日線非多頭且無EMA50多頭斜率"
+            veto = "日線非多頭且無4H確認翻多結構"
 
-        # Pillar 2: High-WR Alpha Trigger OR Fibonacci Golden Pocket (25 pts)
+        # Pillar 2: High-WR Alpha Trigger OR Fibonacci Golden Pocket OR 4H Bullish Reversal (25 pts)
         sl_px = round(price * 0.965, 10)
         tp_px = round(fib_236, 10) if (fib_236 and fib_236 >= price * 1.0525) else round(price * 1.06, 10)
         if has_alpha_long:
             score += 25
             notes.append("高勝率Alpha(" + "＋".join((r.get("alpha_triggers") or [])[:2]) + ")")
+        elif confirmed_4h_bull:
+            score += 22
+            notes.append("4H破底翻/結構翻多")
         elif fib_500 and fib_786 and fib_786 <= price <= fib_500:
             if fib_0 and fib_1 and fib_0 > fib_1:
                 retr = (fib_0 - price) / (fib_0 - fib_1)
@@ -935,14 +946,15 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
         # Pillar 3: Chip Distribution POC & Trapped Ratio (20 pts)
         if poc:
             near_poc_sup = (price >= poc * 0.985)
-            if trapped_pct is not None and trapped_pct >= 75:
+            trap_cap = 88 if confirmed_4h_bull else 75
+            if trapped_pct is not None and trapped_pct >= trap_cap:
                 veto = veto or f"上方籌碼套牢盤高達{trapped_pct}%，解套賣壓過重禁做多"
             elif chip_bias == "bullish" or (near_poc_sup and (trapped_pct or 50) <= 55):
                 score += 18
                 notes.append(f"POC支撐(獲利盤{profit_pct}%)")
-            elif near_poc_sup:
+            elif near_poc_sup or confirmed_4h_bull:
                 score += 12
-                notes.append("貼近POC成本線")
+                notes.append("貼近POC成本線" if near_poc_sup else "底部吸籌轉強")
             else:
                 score += 5
             if conc_pct is not None and conc_pct <= 15:
@@ -1026,9 +1038,13 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
         else:
             score += 10
 
-        # Pillar 4: 123 + Candle + Volume-Price (20 pts)
+        # Pillar 4: 123 + Candle + Volume-Price + Anti-Squeeze Guard (20 pts)
         if r.get("candle_bias") == "bullish":
             veto = veto or "4H出現強勢陽線，暫不逆勢硬空"
+        elif r.get("tv_st_dir") == 1:
+            veto = veto or "4H Supertrend已翻多，禁止逆勢摸頭做空防軋空"
+        elif not has_alpha_short and not (r.get("bear_rev") or r.get("candle_bias") == "bearish"):
+            veto = veto or "反彈區尚未出現明確受阻陰線／見頂反轉K，拒絕盲空接火車"
         if r.get("bear_rev") or r.get("candle_bias") == "bearish":
             score += 10
             notes.append("見頂/受阻K")
@@ -1287,17 +1303,28 @@ def _apply_scan(req: ScanAllRequest, rows):
                     reason = "剛交易過，60分鐘冷卻保護中（杜絕橫盤頻繁洗盤）"
                 elif state["cash"] >= min(req.order_amount, 200.0):
                     cand_side = None
-                    # High-WR OOS-validated Alpha (81.4% WR crypto / 75.4% US): EMA50 slope + closed-bar exhaustion turn!
-                    if alpha_side == "long" and trend_dir != "down":
+                    # True Bidirectional Engine:
+                    # 1. High-WR OOS-validated Alpha (81.4% WR crypto / 75.4% US)
+                    # 2. Confirmed 4H Bullish Reversal (allows catching bear-to-bull flips BEFORE lagging Daily EMA50 turns!)
+                    # 3. Fib Golden Zone ONLY WITH confirmed rejection/reversal candle & 4H Supertrend alignment
+                    confirmed_4h_bull = bool(
+                        r.get("tv_st_dir") == 1
+                        and (r.get("smc_bias") == "bullish" or r.get("smc_liq_sweep") == "bullish_sweep" or r.get("r123_bull"))
+                        and (r.get("candle_bias") == "bullish" or r.get("tv_vwap_bias") == "bullish")
+                        and not r.get("bear_rev")
+                    )
+                    if alpha_side == "long":
                         cand_side = "buy"
-                    elif alpha_side == "short" and trend_dir != "up":
+                    elif alpha_side == "short" and trend_dir != "up" and r.get("tv_st_dir") != 1:
                         cand_side = "short"
-                    elif (trend_dir == "up" or r.get("r123_bull")) and r.get("alpha_slope_dir") == "up" and in_long_zone:
+                    elif confirmed_4h_bull and (r.get("rsi14") is None or 35.0 <= float(r["rsi14"]) <= 66.0):
                         cand_side = "buy"
-                    elif trend_dir == "down" and r.get("alpha_slope_dir") == "down" and in_short_zone:
+                    elif (trend_dir == "up" or r.get("r123_bull")) and r.get("alpha_slope_dir") == "up" and in_long_zone and (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish"):
+                        cand_side = "buy"
+                    elif trend_dir == "down" and r.get("alpha_slope_dir") == "down" and in_short_zone and r.get("tv_st_dir") == -1 and (r.get("bear_rev") or r.get("candle_bias") == "bearish"):
                         cand_side = "short"
-                    elif trend_dir == "down" and in_long_zone:
-                        reason = "日線下降趨勢嚴禁逆勢抄底（改等EMA50空頭反彈竭盡做空）"
+                    elif trend_dir == "down" and in_long_zone and not confirmed_4h_bull:
+                        reason = "日線下降且4H尚未翻多，暫不盲目抄底（待4H Supertrend＋SMC翻多確認）"
 
                     if cand_side:
                         q = _evaluate_quant_confluence(r, cand_side)
@@ -1498,7 +1525,7 @@ def _apply_scan(req: ScanAllRequest, rows):
 # Signals are acted on as soon as they appear (no fixed 30-minute wait).
 # Crypto: checked every 15s (Binance has generous limits). Stocks: every 120s (free quote source limits).
 AUTO_CFG: Dict[str, Any] = {
-    "enabled": True, "order_amount": 400.0, "position_pct": 8.0, "crypto_sec": 60, "stock_sec": 120,
+    "enabled": True, "order_amount": 400.0, "position_pct": 4.0, "crypto_sec": 60, "stock_sec": 120,
     "ai_gate": True, "ollama_model": "crypto-trader-ai:latest",
     "trailing_enabled": True, "trailing_activate_pct": 1.2, "trailing_callback_pct": 1.0,
     "pyramid_enabled": True, "min_quant_score": 75, "max_positions": 20, "daily_loss_limit_pct": -10.0,
@@ -1861,14 +1888,20 @@ def _handle_ws_tick(sym: str, price: float):
             last_t = next((t for t in state.get("trades", []) if t.get("symbol") == sym), None)
             if not (last_t and (int(time.time()) - int(last_t.get("time", 0))) < 3600):
                 trend_dir = snap.get("trend_dir", "range")
-                if snap.get("alpha_side") in ("long", "short"):
+                confirmed_4h_bull = bool(
+                    snap.get("tv_st_dir") == 1
+                    and (snap.get("smc_bias") == "bullish" or snap.get("smc_liq_sweep") == "bullish_sweep" or snap.get("r123_bull"))
+                    and (snap.get("candle_bias") == "bullish" or snap.get("tv_vwap_bias") == "bullish")
+                    and not snap.get("bear_rev")
+                )
+                if snap.get("alpha_side") in ("long", "short") or confirmed_4h_bull:
                     should_trigger = True
                 elif (trend_dir == "up" or snap.get("r123_bull")) and snap.get("alpha_slope_dir") == "up" and fib_500 and fib_786 and fib_786 <= price <= fib_500:
                     has_bull = (snap.get("candle_bias") == "bullish" or snap.get("vol_bias") == "bullish")
-                    if not snap.get("bear_rev") and (has_bull or trend_dir == "up"):
+                    if not snap.get("bear_rev") and has_bull:
                         should_trigger = True
                 elif trend_dir == "down" and snap.get("alpha_slope_dir") == "down" and fb_500 and fb_786 and fb_500 <= price <= fb_786:
-                    if snap.get("candle_bias") != "bullish":
+                    if snap.get("tv_st_dir") == -1 and (snap.get("bear_rev") or snap.get("candle_bias") == "bearish"):
                         should_trigger = True
 
     if not should_trigger:

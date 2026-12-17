@@ -730,8 +730,18 @@ def mirror_trade_to_binance(
             return False, f"{sym} 最小名目金額 {meta['min_notional']} USDT 超出 {notional:.1f} USDT 安全預算，已跳過"
         qty_raw = notional / price if price > 0 else 0.0
         qty_str = _round_step(qty_raw, meta["step_size"])
-        if float(qty_str) < meta["min_qty"] or float(qty_str) <= 0:
-            return False, f"{sym} 計算下單量 {qty_str} 低於最小下單量 {meta['min_qty']}，已跳過"
+        # If ROUND_DOWN truncates notional just pennies below Binance min_notional (e.g. $19.93 < $20.00 on ETH),
+        # bump up by 1 step_size as long as bumped notional stays within safe +10% budget tolerance!
+        if float(qty_str) * price < meta["min_notional"]:
+            try:
+                step_d = Decimal(meta["step_size"]).normalize()
+                bumped = Decimal(qty_str) + step_d
+                if float(bumped) * price <= notional * 1.10:
+                    qty_str = format(bumped.normalize(), "f")
+            except Exception:
+                pass
+        if float(qty_str) < meta["min_qty"] or float(qty_str) <= 0 or float(qty_str) * price < meta["min_notional"]:
+            return False, f"{sym} 計算下單量 {qty_str} 未達幣安最小下單門檻，已安全跳過"
 
         side = "BUY" if action == "buy" else "SELL"
         res, err = _request(

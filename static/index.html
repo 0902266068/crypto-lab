@@ -283,15 +283,44 @@
       }
 
       /* Tighter mobile spacing & full-width cards */
-      .container { padding: 10px; gap: 10px; }
-      .section-wrap { padding: 0 10px 10px; }
-      .bottom-grid { padding: 0 10px 10px; gap: 10px; }
-      .card { padding: 11px 12px; border-radius: 11px; }
+      .container, .section-wrap, .bottom-grid { padding: 8px 10px; gap: 10px; max-width: 100vw; overflow-x: hidden; }
+      .card { padding: 11px 12px; border-radius: 11px; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
       .card-header { flex-wrap: wrap; gap: 8px; padding-bottom: 7px; margin-bottom: 9px; }
       .card-title { font-size: 14px; line-height: 1.35; }
 
+      /* TRUE Native-App Single-Screen Tab Switching on Mobile */
+      body.m-tab-chart #sec-scanner,
+      body.m-tab-chart .bottom-grid,
+      body.m-tab-chart #sec-pionex,
+      body.m-tab-chart #sec-kb { display: none !important; }
+
+      body:not(.m-tab-chart) header .controls,
+      body:not(.m-tab-chart) #quick-bar,
+      body:not(.m-tab-chart) #live-news-bar,
+      body:not(.m-tab-chart) #sec-chart { display: none !important; }
+      body:not(.m-tab-chart) header { padding: 8px 12px; }
+
+      body.m-tab-scanner .bottom-grid,
+      body.m-tab-scanner #sec-pionex,
+      body.m-tab-scanner #sec-kb { display: none !important; }
+      body.m-tab-scanner #sec-scanner .table-scroll { max-height: 60vh !important; }
+
+      body.m-tab-paper #sec-scanner,
+      body.m-tab-paper #sec-backtest,
+      body.m-tab-paper #sec-pionex,
+      body.m-tab-paper #sec-kb { display: none !important; }
+
+      body.m-tab-pionex #sec-scanner,
+      body.m-tab-pionex .bottom-grid,
+      body.m-tab-pionex #sec-kb { display: none !important; }
+      body.m-tab-pionex #sec-pionex .table-scroll { max-height: 50vh !important; }
+
+      body.m-tab-backtest #sec-scanner,
+      body.m-tab-backtest #sec-paper,
+      body.m-tab-backtest #sec-pionex { display: none !important; }
+
       /* Mobile-friendly chart height & horizontal-swipe toolbars */
-      #chart-wrap { height: 400px; }
+      #chart-wrap { height: 380px; }
       .container.chart-expanded #chart-wrap { height: 62vh; min-height: 440px; }
       #chart-legend {
         top: 6px; left: 6px; right: 6px;
@@ -371,7 +400,7 @@
     }
   </style>
 </head>
-<body>
+<body class="m-tab-chart">
   <header>
     <div class="brand">📈 全市場量化分析與模擬複盤系統</div>
     <div class="controls">
@@ -1703,7 +1732,11 @@
       loadSymbolList(market);
       document.getElementById("symbol-input").value = symbol;
       loadOHLCV();
-      window.scrollTo({ top: 0, behavior: "smooth" });
+      if (window.innerWidth <= 768 && typeof switchMobileTab === "function") {
+        switchMobileTab("sec-chart");
+      } else {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
     }
 
     document.getElementById("scan-refresh-btn").addEventListener("click", () => scanAllMarkets(false));
@@ -2247,22 +2280,28 @@
     document.addEventListener("visibilitychange", () => { if (!document.hidden) pollBinanceLiveRam(); });
     setInterval(loadHistoryKB, 60000);
 
-    // Highlight active tab in Mobile Bottom Navigation Bar on tap / scroll
+    // True Single-Screen App Tab Switcher on Mobile (<= 768px)
+    const _mTabClasses = ["m-tab-chart", "m-tab-scanner", "m-tab-paper", "m-tab-pionex", "m-tab-backtest"];
+    function switchMobileTab(secId) {
+      const links = Array.from(document.querySelectorAll("#mobile-bottom-nav a[data-sec]"));
+      const tabCls = "m-tab-" + secId.replace(/^sec-/, "");
+      document.body.classList.remove(..._mTabClasses);
+      document.body.classList.add(_mTabClasses.includes(tabCls) ? tabCls : "m-tab-chart");
+      links.forEach(a => a.classList.toggle("active", a.dataset.sec === secId));
+      window.scrollTo({ top: 0, behavior: "instant" });
+      if (secId === "sec-chart" || secId === "sec-backtest") {
+        setTimeout(() => window.dispatchEvent(new Event("resize")), 60);
+      }
+    }
     (function initMobileBottomNav() {
       const links = Array.from(document.querySelectorAll("#mobile-bottom-nav a[data-sec]"));
       if (!links.length) return;
-      const setActive = (secId) => links.forEach(a => a.classList.toggle("active", a.dataset.sec === secId));
-      links.forEach(a => a.addEventListener("click", () => setActive(a.dataset.sec)));
-      if ("IntersectionObserver" in window) {
-        const obs = new IntersectionObserver((entries) => {
-          const vis = entries.filter(e => e.isIntersecting).sort((a, b) => b.intersectionRatio - a.intersectionRatio);
-          if (vis.length) setActive(vis[0].target.id);
-        }, { rootMargin: "-20% 0px -55% 0px", threshold: [0.05, 0.25] });
-        links.forEach(a => {
-          const el = document.getElementById(a.dataset.sec);
-          if (el) obs.observe(el);
-        });
-      }
+      links.forEach(a => a.addEventListener("click", (e) => {
+        if (window.innerWidth <= 768) {
+          e.preventDefault();
+          switchMobileTab(a.dataset.sec);
+        }
+      }));
     })();
   </script>
 </body>

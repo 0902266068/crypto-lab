@@ -548,7 +548,7 @@
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
           <div style="display:flex; align-items:center; gap:8px;">
             <span class="live-dot"></span>
-            <span style="font-weight:700; font-size:13px; color:#fde047;">📊 派網實盤帳戶與即時合約倉位（WebSocket 即時跳價 ＋ 每 5 秒同步交易所）</span>
+            <span style="font-weight:700; font-size:13px; color:#fde047;">📊 派網實盤帳戶與即時合約倉位（WebSocket 即時跳價 ＋ 每 1 秒同步交易所）</span>
             <span id="px-pos-updated" style="font-size:11.5px; color:var(--muted);">同步中...</span>
           </div>
           <button class="ghost" id="px-refresh-pos-btn" style="padding:3px 9px; font-size:12px; border-color:#fbbf24; color:#fde047;">🔄 立即刷新實盤倉位</button>
@@ -1905,15 +1905,22 @@
       tbody.innerHTML = rowsHtml;
     }
     let _pxRefreshing = false;
+    let _pxBackoffUntil = 0;
     async function refreshPionexLive(showNotice = false) {
+      const now = Date.now();
+      if (!showNotice && (document.hidden || now < _pxBackoffUntil)) return;
       if (_pxRefreshing && !showNotice) return;
       _pxRefreshing = true;
       try {
         const res = await fetch("/api/pionex/test", { method: "POST" });
         const d = await res.json();
         if (!res.ok) {
+          _pxBackoffUntil = Date.now() + 15000;
           if (showNotice) document.getElementById("px-info").textContent = `❌ ${d.detail || "連線失敗"}`;
           return;
+        }
+        if (d.error && String(d.error).includes("429")) {
+          _pxBackoffUntil = Date.now() + 20000;
         }
         renderPionexStatus(d.status);
         renderPionexLivePositions(d, false);
@@ -1927,6 +1934,7 @@
           }
         }
       } catch (e) {
+        _pxBackoffUntil = Date.now() + 10000;
         if (showNotice) document.getElementById("px-info").textContent = `❌ 測試錯誤: ${e.message}`;
       } finally {
         _pxRefreshing = false;
@@ -1993,7 +2001,8 @@
     scanAllMarkets(false);
     loadHistoryKB();
     loadPionexStatus();
-    setInterval(() => refreshPionexLive(false), 5000);
+    setInterval(() => refreshPionexLive(false), 1000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshPionexLive(false); });
     setInterval(loadHistoryKB, 60000);
   </script>
 </body>

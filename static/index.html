@@ -542,6 +542,55 @@
       <div id="px-info" style="font-size:12px; color:var(--muted); background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:8px 10px; line-height:1.6;">
         資安防護：金鑰僅存本機 <code>D:\crypto-lab\.env</code>（永不上傳 GitHub）、API 僅限 <code>127.0.0.1</code> 本機呼叫、預設唯讀不下單；請於派網後台<b>只開「讀取＋合約交易」，嚴禁開啟提幣權限</b>。
       </div>
+
+      <!-- Pionex Real-Time Account & Live Positions Panel -->
+      <div style="margin-top:12px; padding-top:10px; border-top:1px solid rgba(245,158,11,0.22);">
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+          <div style="display:flex; align-items:center; gap:8px;">
+            <span class="live-dot"></span>
+            <span style="font-weight:700; font-size:13px; color:#fde047;">📊 派網實盤帳戶與即時合約倉位（每 15 秒自動同步交易所）</span>
+            <span id="px-pos-updated" style="font-size:11.5px; color:var(--muted);">同步中...</span>
+          </div>
+          <button class="ghost" id="px-refresh-pos-btn" style="padding:3px 9px; font-size:12px; border-color:#fbbf24; color:#fde047;">🔄 立即刷新實盤倉位</button>
+        </div>
+        <div class="paper-kpi-strip" style="margin-bottom:10px;">
+          <div class="paper-kpi-tile">
+            <div class="lbl">合約總資產 (USDT)</div>
+            <div class="val" id="px-kpi-assets" style="color:#fbbf24;">--</div>
+          </div>
+          <div class="paper-kpi-tile">
+            <div class="lbl">合約可用餘額 (USDT)</div>
+            <div class="val" id="px-kpi-avail" style="color:var(--accent);">--</div>
+          </div>
+          <div class="paper-kpi-tile">
+            <div class="lbl">實盤未實現盈虧</div>
+            <div class="val" id="px-kpi-upnl">--</div>
+          </div>
+          <div class="paper-kpi-tile">
+            <div class="lbl">實盤持倉檔數</div>
+            <div class="val" id="px-kpi-poscnt" style="color:var(--text);">0 / 2</div>
+          </div>
+        </div>
+        <div class="table-scroll" style="max-height:220px;">
+          <table>
+            <thead>
+              <tr>
+                <th>合約標的</th>
+                <th>方向 / 槓桿</th>
+                <th>持倉數量</th>
+                <th>開倉均價</th>
+                <th>標記 / 現價</th>
+                <th>占用保證金</th>
+                <th>未實現盈虧 (USDT)</th>
+                <th>強平價</th>
+              </tr>
+            </thead>
+            <tbody id="px-pos-tbody">
+              <tr><td colspan="8" style="text-align:center; color:var(--muted); padding:14px;">正在向派網查詢即時實盤持倉...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -1712,9 +1761,11 @@
     }
 
     let _pxLive = false;
+    let _pxMaxPos = 2;
     function renderPionexStatus(st) {
       if (!st) return;
       _pxLive = !!st.live_enabled;
+      if (st.max_positions) _pxMaxPos = st.max_positions;
       const badge = document.getElementById("px-badge");
       const btn = document.getElementById("px-live-btn");
       if (st.live_enabled) {
@@ -1745,27 +1796,128 @@
       if (st.daily_loss_limit_usdt) document.getElementById("px-loss-lim").value = st.daily_loss_limit_usdt;
       document.getElementById("px-native-sl").checked = st.place_native_sl !== false;
     }
-    async function loadPionexStatus() {
-      try {
-        const res = await fetch("/api/pionex/status");
-        if (res.ok) renderPionexStatus(await res.json());
-      } catch (_) {}
+    function renderPionexLivePositions(d) {
+      if (!d) return;
+      const tbody = document.getElementById("px-pos-tbody");
+      const updEl = document.getElementById("px-pos-updated");
+      const assetsEl = document.getElementById("px-kpi-assets");
+      const availEl = document.getElementById("px-kpi-avail");
+      const upnlEl = document.getElementById("px-kpi-upnl");
+      const cntEl = document.getElementById("px-kpi-poscnt");
+
+      // Parse USDT balance detail from futures_detail.balances
+      let usdtAssets = d.futures_usdt;
+      let usdtAvail = d.futures_usdt;
+      let totalUpnl = 0;
+      const fbList = (d.futures_detail && d.futures_detail.balances) ? d.futures_detail.balances : [];
+      const usdtRow = fbList.find(b => String(b.coin || "").toUpperCase() === "USDT");
+      if (usdtRow) {
+        if (usdtRow.assets !== undefined) usdtAssets = parseFloat(usdtRow.assets);
+        if (usdtRow.available !== undefined) usdtAvail = parseFloat(usdtRow.available);
+        if (usdtRow.unrealizedPnL !== undefined) totalUpnl = parseFloat(usdtRow.unrealizedPnL);
+      }
+
+      const positions = Array.isArray(d.futures_positions) ? d.futures_positions : [];
+      if (positions.length && totalUpnl === 0) {
+        totalUpnl = positions.reduce((acc, p) => acc + parseFloat(p.unrealizedPnL ?? p.unRealizedProfit ?? p.pnl ?? 0), 0);
+      }
+
+      if (assetsEl) assetsEl.textContent = (usdtAssets !== null && usdtAssets !== undefined && !isNaN(usdtAssets)) ? `${Number(usdtAssets).toFixed(4)} USDT` : "--";
+      if (availEl) availEl.textContent = (usdtAvail !== null && usdtAvail !== undefined && !isNaN(usdtAvail)) ? `${Number(usdtAvail).toFixed(4)} USDT` : "--";
+      if (upnlEl) {
+        const sign = totalUpnl > 0 ? "+" : "";
+        upnlEl.textContent = `${sign}${totalUpnl.toFixed(4)} USDT`;
+        upnlEl.style.color = totalUpnl > 0 ? "var(--green)" : (totalUpnl < 0 ? "var(--red)" : "var(--text)");
+      }
+      if (cntEl) cntEl.textContent = `${positions.length} / ${_pxMaxPos}`;
+      if (updEl) updEl.textContent = `更新於 ${new Date().toLocaleTimeString("zh-TW")}`;
+
+      if (!tbody) return;
+      if (d.positions_error) {
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:#f87171; padding:12px;">查詢持倉失敗：${d.positions_error}</td></tr>`;
+        return;
+      }
+      if (!positions.length) {
+        const hint = _pxLive
+          ? "目前派網實盤尚無持倉（跟單已開啟，待 AI 捕捉到高勝率新訊號時將自動開倉並即時顯示於此）"
+          : "目前派網合約尚無持倉（唯讀安全模式）";
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:var(--muted); padding:14px;">${hint}</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = positions.map(p => {
+        const sym = String(p.symbol || "--").toUpperCase();
+        const rawSize = parseFloat(p.size ?? p.positionAmt ?? 0);
+        const absSize = Math.abs(rawSize);
+        const sideRaw = String(p.side || p.positionSide || (rawSize >= 0 ? "LONG" : "SHORT")).toUpperCase();
+        const isLong = sideRaw.includes("LONG") || sideRaw === "BUY";
+        const lev = p.leverage ? `${p.leverage}x` : "--";
+        const entry = parseFloat(p.avgPrice ?? p.entryPrice ?? p.openPrice ?? 0);
+        const binanceSym = sym.replace("_USDT_PERP", "USDT");
+        const mark = parseFloat(p.markPrice ?? p.lastPrice ?? latestPrices[binanceSym] ?? entry);
+        const margin = parseFloat(p.margin ?? p.initialMargin ?? p.positionMargin ?? 0);
+        let upnl = parseFloat(p.unrealizedPnL ?? p.unRealizedProfit ?? p.pnl ?? NaN);
+        if (isNaN(upnl) && entry > 0 && mark > 0) {
+          upnl = (isLong ? (mark - entry) : (entry - mark)) * absSize;
+        }
+        const roePct = (margin > 0 && !isNaN(upnl)) ? (upnl / margin * 100) : (entry > 0 && mark > 0 ? ((isLong ? (mark - entry) : (entry - mark)) / entry * 100) : 0);
+        const liq = parseFloat(p.liquidationPrice ?? p.liqPrice ?? 0);
+        const pnlColor = upnl > 0 ? "var(--green)" : (upnl < 0 ? "var(--red)" : "var(--text)");
+        const sign = upnl > 0 ? "+" : "";
+        return `
+          <tr>
+            <td><b style="color:#fde047;">${sym}</b></td>
+            <td><span class="badge ${isLong ? 'badge-buy' : 'badge-sell'}">${isLong ? '做多 LONG' : '做空 SHORT'} ${lev}</span></td>
+            <td>${absSize}</td>
+            <td>${entry > 0 ? entry.toFixed(entry < 1 ? 5 : 2) : "--"}</td>
+            <td>${mark > 0 ? mark.toFixed(mark < 1 ? 5 : 2) : "--"}</td>
+            <td>${margin > 0 ? margin.toFixed(2) + ' USDT' : "--"}</td>
+            <td style="color:${pnlColor}; font-weight:700;">${isNaN(upnl) ? "--" : `${sign}${upnl.toFixed(4)} (${sign}${roePct.toFixed(2)}%)`}</td>
+            <td style="color:#f87171;">${liq > 0 ? liq.toFixed(liq < 1 ? 5 : 2) : "--"}</td>
+          </tr>
+        `;
+      }).join("");
     }
-    document.getElementById("px-test-btn").addEventListener("click", async () => {
-      const info = document.getElementById("px-info");
-      info.textContent = "🔍 正在以唯讀模式連線派網 API 查詢餘額與永續合約清單...";
+    async function refreshPionexLive(showNotice = false) {
       try {
         const res = await fetch("/api/pionex/test", { method: "POST" });
         const d = await res.json();
-        if (!res.ok) { info.textContent = `❌ ${d.detail || "連線失敗"}`; return; }
-        renderPionexStatus(d.status);
-        if (d.ok) {
-          const posCnt = (d.futures_positions || []).length;
-          info.innerHTML = `✅ <b>派網連線驗證成功（唯讀）！</b> 現貨 USDT: <b>${d.spot_usdt_free}</b>｜合約可用 USDT: <b>${d.futures_usdt ?? "--"}</b>｜派網永續合約數: <b>${d.perp_symbols_count}</b> 檔｜目前合約持倉: <b>${posCnt}</b> 檔。`;
-        } else {
-          info.innerHTML = `⚠️ <b>連線未通過：</b>${d.error || "請檢查 D:\\crypto-lab\\.env 中的 PIONEX_API_KEY 與 PIONEX_API_SECRET"}`;
+        if (!res.ok) {
+          if (showNotice) document.getElementById("px-info").textContent = `❌ ${d.detail || "連線失敗"}`;
+          return;
         }
-      } catch (e) { info.textContent = `❌ 測試錯誤: ${e.message}`; }
+        renderPionexStatus(d.status);
+        renderPionexLivePositions(d);
+        if (showNotice) {
+          const info = document.getElementById("px-info");
+          if (d.ok) {
+            const posCnt = (d.futures_positions || []).length;
+            info.innerHTML = `✅ <b>派網連線驗證成功（唯讀）！</b> 現貨 USDT: <b>${d.spot_usdt_free}</b>｜合約可用 USDT: <b>${d.futures_usdt ?? "--"}</b>｜派網永續合約數: <b>${d.perp_symbols_count}</b> 檔｜目前合約持倉: <b>${posCnt}</b> 檔。`;
+          } else {
+            info.innerHTML = `⚠️ <b>連線未通過：</b>${d.error || "請檢查 D:\\crypto-lab\\.env 中的 PIONEX_API_KEY 與 PIONEX_API_SECRET"}`;
+          }
+        }
+      } catch (e) {
+        if (showNotice) document.getElementById("px-info").textContent = `❌ 測試錯誤: ${e.message}`;
+      }
+    }
+    async function loadPionexStatus() {
+      try {
+        const res = await fetch("/api/pionex/status");
+        if (res.ok) {
+          const st = await res.json();
+          renderPionexStatus(st);
+          if (st.configured) refreshPionexLive(false);
+        }
+      } catch (_) {}
+    }
+    document.getElementById("px-test-btn").addEventListener("click", async () => {
+      document.getElementById("px-info").textContent = "🔍 正在以唯讀模式連線派網 API 查詢餘額與永續合約清單...";
+      await refreshPionexLive(true);
+    });
+    document.getElementById("px-refresh-pos-btn").addEventListener("click", async (e) => {
+      e.target.textContent = "同步中...";
+      try { await refreshPionexLive(false); } finally { e.target.textContent = "🔄 立即刷新實盤倉位"; }
     });
     document.getElementById("px-save-btn").addEventListener("click", async () => {
       const levVal = document.getElementById("px-lev").value;
@@ -1810,6 +1962,7 @@
     scanAllMarkets(false);
     loadHistoryKB();
     loadPionexStatus();
+    setInterval(() => refreshPionexLive(false), 15000);
     setInterval(loadHistoryKB, 60000);
   </script>
 </body>

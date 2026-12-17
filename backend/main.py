@@ -797,7 +797,12 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         peak_price = min(prev_peak_px, price)
         peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct, (avg_p - peak_price) / avg_p * 100.0)
         trailing_active = bool(pos.get("trailing_active")) or (enabled and peak_pnl >= act_pct)
-        eff_cb = max(0.6, round(cb_pct * 0.6, 2)) if peak_pnl >= 5.0 else cb_pct
+        if peak_pnl >= 5.0:
+            eff_cb = max(0.65, round(cb_pct * 0.65, 2))
+        elif peak_pnl >= 2.5:
+            eff_cb = max(0.90, round(cb_pct * 0.95, 2))
+        else:
+            eff_cb = max(1.15, round(cb_pct * 1.15, 2))
         new_sl = base_sl
         locked_pnl = None
         if enabled and trailing_active:
@@ -813,7 +818,12 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         peak_price = max(prev_peak_px, price)
         peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct, (peak_price - avg_p) / avg_p * 100.0)
         trailing_active = bool(pos.get("trailing_active")) or (enabled and peak_pnl >= act_pct)
-        eff_cb = max(0.6, round(cb_pct * 0.6, 2)) if peak_pnl >= 5.0 else cb_pct
+        if peak_pnl >= 5.0:
+            eff_cb = max(0.65, round(cb_pct * 0.65, 2))
+        elif peak_pnl >= 2.5:
+            eff_cb = max(0.90, round(cb_pct * 0.95, 2))
+        else:
+            eff_cb = max(1.15, round(cb_pct * 1.15, 2))
         new_sl = base_sl
         locked_pnl = None
         if enabled and trailing_active:
@@ -1045,10 +1055,18 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
         else:
             score += 7
 
+    # Anti-Chase RSI Exhaustion Guard (prevents shorting oversold bottoms / chasing overbought tops)
+    rsi_val = r.get("rsi14")
+    if rsi_val is not None:
+        if side == "short" and float(rsi_val) < 30.0:
+            veto = veto or f"4H RSI過低({float(rsi_val):.1f} < 30 已超賣)，嚴禁地板追空防軋空反彈"
+        elif side == "buy" and float(rsi_val) > 72.0:
+            veto = veto or f"4H RSI過熱({float(rsi_val):.1f} > 72 已超買)，嚴禁追高防回吐套牢"
+
     # TradingView Pro Suite Confluence & Real-Money ATR Volatility Guard
     atr_pct = r.get("tv_atr_pct")
-    if atr_pct is not None and atr_pct > 8.5:
-        veto = veto or f"4H ATR波動率過高({atr_pct}% > 8.5%)，防山寨幣劇烈插針爆倉"
+    if atr_pct is not None and atr_pct > 7.0:
+        veto = veto or f"4H ATR波動率過高({atr_pct}% > 7.0%)，防山寨幣劇烈插針爆倉"
     tv_hits = 0
     if (side == "buy" and r.get("tv_st_dir") == 1) or (side == "short" and r.get("tv_st_dir") == -1):
         tv_hits += 1
@@ -1198,9 +1216,9 @@ def _apply_scan(req: ScanAllRequest, rows):
                 action, reason = "sell", f"多單觸及止盈目標({pnl_pct:+.1f}%)"
             elif (new_sl and price <= new_sl) or (fib_786 and price < fib_786 * 0.995 and pnl_pct <= -1.5) or pnl_pct <= -3.5:
                 action, reason = "sell", f"多單觸發停損保護({pnl_pct:+.1f}%)"
-            elif r.get("r123_bear") and fib_500 and price < fib_500 and (pnl_pct >= 1.2 or pnl_pct <= -2.0):
+            elif r.get("r123_bear") and fib_500 and price < fib_500 and (pnl_pct >= 2.5 or pnl_pct <= -2.0):
                 action, reason = "sell", f"多單遇123空頭反轉出場({pnl_pct:+.1f}%)"
-            elif pnl_pct >= 1.5 and r.get("bear_rev") and fib_500 and price >= fib_500:
+            elif pnl_pct >= 3.0 and r.get("bear_rev") and fib_500 and price >= fib_500:
                 action, reason = "sell", f"多單淨賺遇反轉訊號({r.get('bear_txt')})落袋({pnl_pct:+.1f}%)"
             else:
                 tr_tag = f"｜📈移動停利鎖利{tr['locked_pnl_pct']:+.2f}%" if tr["trailing_active"] and tr["locked_pnl_pct"] is not None else ""
@@ -1235,9 +1253,9 @@ def _apply_scan(req: ScanAllRequest, rows):
                 action, reason = "cover", f"空單觸及下檔止盈目標({pnl_pct:+.1f}%)"
             elif (new_sl and price >= new_sl) or (fb_786 and price > fb_786 * 1.005 and pnl_pct <= -1.5) or pnl_pct <= -3.5:
                 action, reason = "cover", f"空單觸發停損保護({pnl_pct:+.1f}%)"
-            elif r.get("r123_bull") and fb_500 and price > fb_500 and (pnl_pct >= 1.2 or pnl_pct <= -2.0):
+            elif r.get("r123_bull") and fb_500 and price > fb_500 and (pnl_pct >= 2.5 or pnl_pct <= -2.0):
                 action, reason = "cover", f"空單遇123多頭反轉出場({pnl_pct:+.1f}%)"
-            elif pnl_pct >= 1.5 and has_bull_rev and fb_500 and price <= fb_500:
+            elif pnl_pct >= 3.0 and has_bull_rev and fb_500 and price <= fb_500:
                 action, reason = "cover", f"空單淨賺遇止跌訊號落袋({pnl_pct:+.1f}%)"
             else:
                 tr_tag = f"｜📈移動停利鎖利{tr['locked_pnl_pct']:+.2f}%" if tr["trailing_active"] and tr["locked_pnl_pct"] is not None else ""
@@ -1324,7 +1342,7 @@ def _apply_scan(req: ScanAllRequest, rows):
             else reason
         )
 
-        def _calc_dynamic_order_amt(cur_state: Dict[str, Any], stop_p: Optional[float], px: float, risk_pct: float, is_short_side: bool) -> float:
+        def _calc_dynamic_order_amt(cur_state: Dict[str, Any], stop_p: Optional[float], px: float, risk_pct: float, is_short_side: bool, atr_val: Optional[float] = None) -> float:
             pos_val = sum(
                 float(pv.get("margin") or (float(pv.get("qty") or 0) * float(pv.get("avg_price") or 0)))
                 for pv in (cur_state.get("positions") or {}).values()
@@ -1333,7 +1351,14 @@ def _apply_scan(req: ScanAllRequest, rows):
             pct = float(AUTO_CFG.get("position_pct", 8.0)) / 100.0
             # Scale smoothly by quant conviction (1.5% -> 0.85x, 2.0% -> 1.0x, 2.5% -> 1.15x)
             conv_mult = max(0.75, min(1.20, risk_pct / 0.02)) if risk_pct > 0 else 1.0
-            target = round(total_eq * pct * conv_mult, 2)
+            # Wall Street Volatility-Parity Scaling: cap noisy high-ATR altcoins automatically!
+            vol_mult = 1.0
+            if atr_val is not None and atr_val > 0:
+                if atr_val > 4.0:
+                    vol_mult = 0.55
+                elif atr_val > 2.4:
+                    vol_mult = 0.80
+            target = round(total_eq * pct * conv_mult * vol_mult, 2)
             # Also honor ATR / Fractional Kelly cap if tighter
             if stop_p and px > 0:
                 sl_d = ((stop_p - px) / px) if is_short_side else ((px - stop_p) / px)
@@ -1344,16 +1369,17 @@ def _apply_scan(req: ScanAllRequest, rows):
             avail = float(cur_state.get("cash") or 0.0)
             return round(max(0.0, min(target, max_single, avail)), 2)
 
+        row_atr_pct = r.get("tv_atr_pct")
         if req.auto_execute and action == "buy" and state["cash"] >= 200.0:
-            buy_amt = _calc_dynamic_order_amt(state, stop_px, price, q_risk_pct, False)
+            buy_amt = _calc_dynamic_order_amt(state, stop_px, price, q_risk_pct, False, row_atr_pct)
             if buy_amt >= 200.0:
-                reason += f"（動態8%複利倉位｜風險{q_risk_pct*100:.1f}%，停損{stop_px or price*0.96:.4f}，投入{buy_amt:.1f}）"
+                reason += f"（動態波動平價倉位｜風險{q_risk_pct*100:.1f}%，停損{stop_px or price*0.96:.4f}，投入{buy_amt:.1f}）"
                 state = execute_paper_trade(
                     market=r["market"], symbol=sym, side="buy", price=price,
                     amount=buy_amt,
                     note=f"[AI機構多因子做多] {reason}",
                 )
-                init_sl = round(max(stop_px or (price * 0.96), price * 0.96), 10)
+                init_sl = round(max(stop_px or (price * 0.96), price * 0.95), 10)
                 init_tp = round(q_tp_px or fib_236 or (price * 1.05), 10)
                 state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
                 actions_taken.append(f"做多 {sym} @ {price} (${buy_amt:.0f})")
@@ -1361,7 +1387,7 @@ def _apply_scan(req: ScanAllRequest, rows):
                     try:
                         ok_bn, msg_bn = binance_client.mirror_trade_to_binance(
                             sym, "buy", price, sl_price=init_sl,
-                            quant_score=r.get("quant_score"), atr_pct=r.get("atr_pct"),
+                            quant_score=r.get("quant_score"), atr_pct=row_atr_pct,
                         )
                         if ok_bn:
                             actions_taken.append(msg_bn)
@@ -1371,22 +1397,22 @@ def _apply_scan(req: ScanAllRequest, rows):
                     try:
                         ok_px, msg_px = pionex_client.mirror_trade_to_pionex(
                             sym, "buy", price, sl_price=init_sl,
-                            quant_score=r.get("quant_score"), atr_pct=r.get("atr_pct"),
+                            quant_score=r.get("quant_score"), atr_pct=row_atr_pct,
                         )
                         if ok_px:
                             actions_taken.append(msg_px)
                     except Exception:
                         pass
         elif req.auto_execute and action == "short" and state["cash"] >= 200.0:
-            short_amt = _calc_dynamic_order_amt(state, stop_px, price, q_risk_pct, True)
+            short_amt = _calc_dynamic_order_amt(state, stop_px, price, q_risk_pct, True, row_atr_pct)
             if short_amt >= 200.0:
-                reason += f"（動態8%複利倉位｜風險{q_risk_pct*100:.1f}%，空單停損{stop_px or price*1.035:.4f}，保證金{short_amt:.1f}）"
+                reason += f"（動態波動平價倉位｜風險{q_risk_pct*100:.1f}%，空單停損{stop_px or price*1.035:.4f}，保證金{short_amt:.1f}）"
                 state = execute_paper_trade(
                     market=r["market"], symbol=sym, side="short", price=price,
                     amount=short_amt,
                     note=f"[AI機構多因子做空] {reason}",
                 )
-                init_sl = round(min(stop_px or (price * 1.035), price * 1.035), 10)
+                init_sl = round(min(stop_px or (price * 1.035), price * 1.045), 10)
                 init_tp = round(q_tp_px or fb_236 or (price * 0.95), 10)
                 state = update_position_meta(sym, sl_price=init_sl, tp_price=init_tp, peak_pnl_pct=0.0, peak_price=price)
                 actions_taken.append(f"做空 {sym} @ {price} (${short_amt:.0f})")
@@ -1394,7 +1420,7 @@ def _apply_scan(req: ScanAllRequest, rows):
                     try:
                         ok_bn, msg_bn = binance_client.mirror_trade_to_binance(
                             sym, "short", price, sl_price=init_sl,
-                            quant_score=r.get("quant_score"), atr_pct=r.get("atr_pct"),
+                            quant_score=r.get("quant_score"), atr_pct=row_atr_pct,
                         )
                         if ok_bn:
                             actions_taken.append(msg_bn)
@@ -1404,7 +1430,7 @@ def _apply_scan(req: ScanAllRequest, rows):
                     try:
                         ok_px, msg_px = pionex_client.mirror_trade_to_pionex(
                             sym, "short", price, sl_price=init_sl,
-                            quant_score=r.get("quant_score"), atr_pct=r.get("atr_pct"),
+                            quant_score=r.get("quant_score"), atr_pct=row_atr_pct,
                         )
                         if ok_px:
                             actions_taken.append(msg_px)
@@ -1700,8 +1726,8 @@ def _ms_patrol_tick(sym: str, price: float, event_ms: int = 0) -> None:
     elif pos_side == "short":
         if new_sl and price >= new_sl:
             close_reason = f"觸及空單硬停損線 {new_sl:.6g}（{pnl_pct:+.2f}%）"
-        elif pnl_pct <= -3.5:
-            close_reason = f"觸及 -3.5% 風控止損上限（{pnl_pct:+.2f}%）"
+        elif pnl_pct <= -4.5 or (not new_sl and pnl_pct <= -3.5):
+            close_reason = f"觸及風控止損上限（{pnl_pct:+.2f}%）"
         elif fb_786 and price > fb_786 * 1.005 and pnl_pct <= -1.5:
             close_reason = f"突破空單斐波 0.786 結構止損（{pnl_pct:+.2f}%）"
         elif not tr["trailing_active"] and pnl_pct >= 1.5 and ((dyn_tp and price <= dyn_tp) or (fb_236 and price <= fb_236)):
@@ -1709,8 +1735,8 @@ def _ms_patrol_tick(sym: str, price: float, event_ms: int = 0) -> None:
     else:
         if new_sl and price <= new_sl:
             close_reason = f"觸及多單硬停損線 {new_sl:.6g}（{pnl_pct:+.2f}%）"
-        elif pnl_pct <= -3.5:
-            close_reason = f"觸及 -3.5% 風控止損上限（{pnl_pct:+.2f}%）"
+        elif pnl_pct <= -4.5 or (not new_sl and pnl_pct <= -3.5):
+            close_reason = f"觸及風控止損上限（{pnl_pct:+.2f}%）"
         elif fib_786 and price < fib_786 * 0.995 and pnl_pct <= -1.5:
             close_reason = f"跌破多單斐波 0.786 結構止損（{pnl_pct:+.2f}%）"
         elif not tr["trailing_active"] and pnl_pct >= 1.5 and ((dyn_tp and price >= dyn_tp) or (fib_236 and price >= fib_236)):

@@ -171,7 +171,6 @@ _FREELM_POOL = (
     "nemotron-3.5-lightning",
     "mistral-small-3.2-24b",
     "gemma-4-31b-heretic",
-    "lfm3-1.7b",
     "free-router",
     "qwen3.5-9b",
     "gpt-oss-20b",

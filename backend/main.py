@@ -2313,15 +2313,28 @@ def _patrol_single_position(sym: str, pos: Dict[str, Any], state: Dict[str, Any]
     return rev_item, act_txt
 
 
+_PATROL_RR_IDX = 0
+
+
 def _patrol_open_positions_once():
-    """Autonomous parallel AI patrol: researches ALL open positions simultaneously (~5s total)."""
+    """Autonomous parallel AI patrol: researches open positions (smooth 2-per-cycle batch on local GPU so RTX 3080 never queues up)."""
+    global _PATROL_RR_IDX
     state = load_state()
     positions = dict(state.get("positions") or {})
     if not positions:
         return {"reviewed": [], "actions": []}
+    items = list(positions.items())
+    on_local_gpu = get_ai_engine_status().get("active_backend") != "freellmapi"
+    if on_local_gpu and len(items) > 2:
+        # Round-robin 2 positions per sweep on local RTX 3080 so GPU never saturates (ms-WS already guards all positions <10ms!)
+        start = _PATROL_RR_IDX % len(items)
+        batch = [items[(start + i) % len(items)] for i in range(2)]
+        _PATROL_RR_IDX = (start + 2) % len(items)
+        items = batch
     reviewed, actions = [], []
-    with ThreadPoolExecutor(max_workers=min(8, len(positions))) as ex:
-        futs = [ex.submit(_patrol_single_position, sym, pos, state) for sym, pos in positions.items()]
+    max_w = 1 if on_local_gpu else min(8, len(items))
+    with ThreadPoolExecutor(max_workers=max(1, max_w)) as ex:
+        futs = [ex.submit(_patrol_single_position, sym, pos, state) for sym, pos in items]
         for f in futs:
             try:
                 rev_item, act_txt = f.result()
@@ -2337,9 +2350,10 @@ def _patrol_open_positions_once():
 
 
 def _trigger_event_patrol_async(sym: str):
-    """Event-driven instant AI patrol when a held position moves >= 0.35% or hits a 15s flash spike (5s cooldown)."""
+    """Event-driven instant AI patrol when a held position moves >= 0.35% or hits a 15s flash spike."""
     now = time.time()
-    if now - _LAST_EVENT_PATROL.get(sym, 0.0) < 5.0:
+    cooldown = 30.0 if (get_ai_engine_status().get("active_backend") != "freellmapi") else 5.0
+    if now - _LAST_EVENT_PATROL.get(sym, 0.0) < cooldown:
         return
     _LAST_EVENT_PATROL[sym] = now
     def _job():
@@ -2356,7 +2370,7 @@ def _trigger_event_patrol_async(sym: str):
 
 
 def _ai_position_patrol_loop():
-    """Every 15 seconds, autonomously research all open positions in parallel (paired with <1ms BookTicker guard)."""
+    """Autonomously research open positions (15s on cloud FreeLLMAPI; 30s smooth round-robin on local RTX 3080, paired with <10ms BookTicker guard)."""
     _AUTO_STOP.wait(6)
     while not _AUTO_STOP.is_set():
         if AUTO_CFG["enabled"]:
@@ -2364,7 +2378,8 @@ def _ai_position_patrol_loop():
                 _patrol_open_positions_once()
             except Exception:
                 pass
-        _AUTO_STOP.wait(15)
+        wait_s = 30 if (get_ai_engine_status().get("active_backend") != "freellmapi") else 15
+        _AUTO_STOP.wait(wait_s)
 
 
 def _ai_learning_loop():

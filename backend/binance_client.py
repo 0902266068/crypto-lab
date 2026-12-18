@@ -787,11 +787,17 @@ def mirror_trade_to_binance(
         ratio = max(0.1, min(1.0, float(partial_ratio or 1.0)))
         raw_close_qty = target["size"] * ratio
         qty_str = _round_step(raw_close_qty, meta["step_size"])
-        # If partial close quantity rounds below min_qty or leaves tiny dust below min_qty, close full position cleanly
-        if ratio < 1.0 and (float(qty_str) < meta["min_qty"] or (target["size"] - float(qty_str)) < meta["min_qty"]):
-            ratio = 1.0
-            qty_str = _round_step(target["size"], meta["step_size"])
-        if float(qty_str) <= 0:
+        close_q = float(qty_str)
+        rem_q = target["size"] - close_q
+        # Smart small-account guard for 4-stage TP1~TP3 partial closes:
+        # If partial slice notional < Binance min_notional (or leaves unclosable dust < min_qty),
+        # keep the position riding risk-free under the newly ratcheted Algo SL instead of prematurely closing 100%!
+        if ratio < 0.99:
+            min_n = max(5.0, float(meta.get("min_notional") or 5.0))
+            if close_q < meta["min_qty"] or (close_q * price) < min_n or (rem_q > 0 and (rem_q < meta["min_qty"] or rem_q * price < min_n)):
+                _audit("LIVE_PARTIAL_SKIP_SMALL", {"symbol": sym, "ratio": round(ratio, 2), "slice_notional": round(close_q * price, 2), "min_notional": min_n})
+                return False, f"幣安 {sym} 單筆名目較小，跳過細分減倉並直接上移原生保本止損鎖利"
+        if close_q <= 0:
             return False, f"幣安 {sym} 平倉數量為 0"
         close_side = "SELL" if target["side"] == "LONG" else "BUY"
         res, err = _request(
@@ -806,7 +812,7 @@ def mirror_trade_to_binance(
             },
             auth=True,
         )
-        _audit("LIVE_CLOSE" if ratio >= 0.99 else "LIVE_PARTIAL_TP1", {"symbol": sym, "side": close_side, "qty": qty_str, "ratio": round(ratio, 2), "ok": not err, "err": err})
+        _audit("LIVE_CLOSE" if ratio >= 0.99 else "LIVE_PARTIAL_TP", {"symbol": sym, "side": close_side, "qty": qty_str, "ratio": round(ratio, 2), "ok": not err, "err": err})
         if err:
             return False, f"幣安平倉失敗: {err}"
         if ratio >= 0.99:
@@ -814,6 +820,6 @@ def mirror_trade_to_binance(
             _request("DELETE", "/fapi/v1/allOpenOrders", params={"symbol": sym}, auth=True)
             _request("DELETE", "/fapi/v1/algoOpenOrders", params={"symbol": sym}, auth=True)
             return True, f"幣安實盤已平倉 {sym} x {qty_str}"
-        return True, f"💎 幣安實盤已分批停利 {int(ratio*100)}% {sym} x {qty_str}（剩餘倉位自動移動保本）"
+        return True, f"💎 幣安實盤已分批停利 {int(ratio*100)}% {sym} x {qty_str}（剩餘倉位自動上移止損鎖利）"
 
     return False, f"不支援的動作: {action}"

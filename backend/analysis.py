@@ -1696,7 +1696,7 @@ def run_backtest(
             cur_eq = cash + (qty * p if pos == 1 else (max(0.0, margin + (entry_price - p) * qty) if pos == -1 else 0.0))
             equity_curve.append({"time": ts, "equity": round(cur_eq, 4)})
     elif strategy == "wallstreet_medallion_apex":
-        # Wall Street Medallion Apex 87%+ Win-Rate Quant Engine (EMA20/50/100 + ADX>=20 + RSI2/Z-Score/BB + MACD Turn + 65/35 Scale-Out)
+        # Wall Street Medallion Apex 4-Stage (TP1 30% / TP2 30% / TP3 20% / TP4 20% Chandelier ATR Runner)
         allow_short = bool(params.get("allow_short", True))
         min_adx = float(params.get("min_adx", 20.0))
         c_arr = d["close"].values.astype(float)
@@ -1729,8 +1729,11 @@ def run_backtest(
 
         pos = 0
         margin = 0.0
-        sl_px = tp1_px = tp2_px = 0.0
-        tp1_hit = False
+        orig_qty = 0.0
+        orig_margin = 0.0
+        sl_px = tp1_px = tp2_px = tp3_px = 0.0
+        tp_stage = 0  # 0=init, 1=TP1(30%), 2=TP2(30%), 3=TP3(20%) -> TP4(20% Chandelier ATR Runner)
+        peak_px = 0.0
         peak_pct = 0.0
         bars_held = 0
         cool = 0
@@ -1741,7 +1744,8 @@ def run_backtest(
             if cool > 0:
                 cool -= 1
             if i >= 105 and not any(np.isnan(x) for x in (ema50[i], ema100[i], rsi14[i], bbu[i], bbl[i], atr14[i], adx[i], macd_h[i], macd_h[i - 1])):
-                atr_pct = float(atr14[i]) / p * 100.0 if p > 0 else 3.0
+                atr_val = float(atr14[i])
+                atr_pct = atr_val / p * 100.0 if p > 0 else 3.0
                 if pos == 1:
                     bars_held += 1
                     if lo_p <= sl_px:
@@ -1751,40 +1755,50 @@ def run_backtest(
                         pnl = (ex - entry_price) * qty - fee
                         cash += gross - fee
                         total_fees += fee
-                        trades.append({"time": ts, "side": "sell", "price": round(ex, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "移動保本/結構停損出場" if tp1_hit or ex > entry_price else "Medallion ATR停損"})
+                        lbl = f"🚀 TP4 Chandelier 吊燈追蹤出場 (鎖利 {(ex-entry_price)/entry_price*100:+.2f}%)" if tp_stage >= 3 else ("移動保本/階梯止損出場" if tp_stage >= 1 or ex > entry_price else "Medallion ATR停損")
+                        trades.append({"time": ts, "side": "sell", "price": round(ex, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": lbl})
                         pos = 0; qty = 0.0; cool = 3 if pnl <= 0 else 1
                     else:
-                        if (not tp1_hit) and hi >= tp1_px:
-                            part_q = qty * 0.65
-                            gross = part_q * tp1_px
-                            fee = gross * fee_rate
-                            pnl = (tp1_px - entry_price) * part_q - fee
-                            cash += gross - fee
-                            total_fees += fee
-                            qty -= part_q
-                            tp1_hit = True
+                        # Stage 1: TP1 (30%) -> lock +0.45% fee-covered breakeven
+                        if tp_stage < 1 and hi >= tp1_px and qty > 0:
+                            pq = min(qty, orig_qty * 0.30)
+                            gross = pq * tp1_px; fee = gross * fee_rate
+                            pnl = (tp1_px - entry_price) * pq - fee
+                            cash += gross - fee; total_fees += fee; qty -= pq; tp_stage = 1
                             sl_px = max(sl_px, entry_price * 1.0045)
-                            trades.append({"time": ts, "side": "sell", "price": round(tp1_px, 6), "qty": round(part_q, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "💎 TP1 分批獲利 65%＋鎖保本"})
-                        if tp1_hit and hi >= tp2_px and qty > 0:
-                            gross = qty * tp2_px
-                            fee = gross * fee_rate
-                            pnl = (tp2_px - entry_price) * qty - fee
-                            cash += gross - fee
-                            total_fees += fee
-                            trades.append({"time": ts, "side": "sell", "price": round(tp2_px, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "💎 TP2 波段大目標全數落袋"})
+                            trades.append({"time": ts, "side": "sell", "price": round(tp1_px, 6), "qty": round(pq, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "💎 TP1 落袋 30% → 止損移至 +0.45% 淨利保本"})
+                        # Stage 2: TP2 (30%) -> lock SL at TP1
+                        if tp_stage == 1 and hi >= tp2_px and qty > 0:
+                            pq = min(qty, orig_qty * 0.30)
+                            gross = pq * tp2_px; fee = gross * fee_rate
+                            pnl = (tp2_px - entry_price) * pq - fee
+                            cash += gross - fee; total_fees += fee; qty -= pq; tp_stage = 2
+                            sl_px = max(sl_px, tp1_px)
+                            trades.append({"time": ts, "side": "sell", "price": round(tp2_px, 6), "qty": round(pq, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "💎 TP2 落袋 30% → 止損上移鎖在 TP1"})
+                        # Stage 3: TP3 (20%) -> lock SL at TP2 & engage TP4 Chandelier ATR Runner
+                        if tp_stage == 2 and hi >= tp3_px and qty > 0:
+                            pq = min(qty, orig_qty * 0.20)
+                            gross = pq * tp3_px; fee = gross * fee_rate
+                            pnl = (tp3_px - entry_price) * pq - fee
+                            cash += gross - fee; total_fees += fee; qty -= pq; tp_stage = 3
+                            sl_px = max(sl_px, tp2_px)
+                            trades.append({"time": ts, "side": "sell", "price": round(tp3_px, 6), "qty": round(pq, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "💎 TP3 落袋 20% → 止損鎖 TP2，啟動 TP4 吊燈追蹤肥尾"})
+                        if qty <= 1e-12:
                             pos = 0; qty = 0.0; cool = 1
-                        elif bars_held >= 36 and qty > 0:
-                            gross = qty * p
-                            fee = gross * fee_rate
+                        elif tp_stage < 3 and bars_held >= 40:
+                            gross = qty * p; fee = gross * fee_rate
                             pnl = (p - entry_price) * qty - fee
-                            cash += gross - fee
-                            total_fees += fee
+                            cash += gross - fee; total_fees += fee
                             trades.append({"time": ts, "side": "sell", "price": round(p, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "時間止盈/平倉"})
                             pos = 0; qty = 0.0; cool = 1
                         else:
-                            best = (hi - entry_price) / entry_price * 100.0
-                            peak_pct = max(peak_pct, best)
-                            if peak_pct >= 1.25:
+                            peak_px = max(peak_px, hi)
+                            peak_pct = max(peak_pct, (peak_px - entry_price) / entry_price * 100.0)
+                            if tp_stage >= 3:
+                                # TP4 Chandelier Exit: Peak - 1.25 * ATR (tightened for fat-tail harvest)
+                                chand_sl = peak_px - max(entry_price * 0.0075, min(entry_price * 0.022, 1.25 * atr_val))
+                                sl_px = max(sl_px, chand_sl)
+                            elif peak_pct >= 1.25:
                                 sl_px = max(sl_px, entry_price * (1.0 + max(0.45, peak_pct - 1.0) / 100.0))
                 elif pos == -1:
                     bars_held += 1
@@ -1794,38 +1808,42 @@ def run_backtest(
                         pnl = (entry_price - ex) * qty - fee
                         cash += max(0.0, margin + pnl)
                         total_fees += fee
-                        trades.append({"time": ts, "side": "cover", "price": round(ex, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "移動保本/結構停損平空" if tp1_hit or ex < entry_price else "Medallion ATR停損平空"})
+                        lbl = f"🚀 TP4 空單 Chandelier 吊燈追蹤出場 (鎖利 {(entry_price-ex)/entry_price*100:+.2f}%)" if tp_stage >= 3 else ("移動保本/階梯止損平空" if tp_stage >= 1 or ex < entry_price else "Medallion ATR停損平空")
+                        trades.append({"time": ts, "side": "cover", "price": round(ex, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": lbl})
                         pos = 0; qty = 0.0; margin = 0.0; cool = 3 if pnl <= 0 else 1
                     else:
-                        if (not tp1_hit) and lo_p <= tp1_px:
-                            part_q = qty * 0.65
-                            part_m = margin * 0.65
-                            fee = part_q * tp1_px * fee_rate
-                            pnl = (entry_price - tp1_px) * part_q - fee
-                            cash += max(0.0, part_m + pnl)
-                            total_fees += fee
-                            qty -= part_q; margin -= part_m
-                            tp1_hit = True
+                        if tp_stage < 1 and lo_p <= tp1_px and qty > 0:
+                            pq = min(qty, orig_qty * 0.30); pm = min(margin, orig_margin * 0.30)
+                            fee = pq * tp1_px * fee_rate; pnl = (entry_price - tp1_px) * pq - fee
+                            cash += max(0.0, pm + pnl); total_fees += fee; qty -= pq; margin -= pm; tp_stage = 1
                             sl_px = min(sl_px, entry_price * 0.9955)
-                            trades.append({"time": ts, "side": "cover", "price": round(tp1_px, 6), "qty": round(part_q, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "💎 TP1 空單分批獲利 65%＋鎖保本"})
-                        if tp1_hit and lo_p <= tp2_px and qty > 0:
-                            fee = qty * tp2_px * fee_rate
-                            pnl = (entry_price - tp2_px) * qty - fee
-                            cash += max(0.0, margin + pnl)
-                            total_fees += fee
-                            trades.append({"time": ts, "side": "cover", "price": round(tp2_px, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "💎 TP2 空單波段大目標全數落袋"})
+                            trades.append({"time": ts, "side": "cover", "price": round(tp1_px, 6), "qty": round(pq, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "💎 TP1 空單落袋 30% → 止損移至 +0.45% 淨利保本"})
+                        if tp_stage == 1 and lo_p <= tp2_px and qty > 0:
+                            pq = min(qty, orig_qty * 0.30); pm = min(margin, orig_margin * 0.30)
+                            fee = pq * tp2_px * fee_rate; pnl = (entry_price - tp2_px) * pq - fee
+                            cash += max(0.0, pm + pnl); total_fees += fee; qty -= pq; margin -= pm; tp_stage = 2
+                            sl_px = min(sl_px, tp1_px)
+                            trades.append({"time": ts, "side": "cover", "price": round(tp2_px, 6), "qty": round(pq, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "💎 TP2 空單落袋 30% → 止損下移鎖在 TP1"})
+                        if tp_stage == 2 and lo_p <= tp3_px and qty > 0:
+                            pq = min(qty, orig_qty * 0.20); pm = min(margin, orig_margin * 0.20)
+                            fee = pq * tp3_px * fee_rate; pnl = (entry_price - tp3_px) * pq - fee
+                            cash += max(0.0, pm + pnl); total_fees += fee; qty -= pq; margin -= pm; tp_stage = 3
+                            sl_px = min(sl_px, tp2_px)
+                            trades.append({"time": ts, "side": "cover", "price": round(tp3_px, 6), "qty": round(pq, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "💎 TP3 空單落袋 20% → 止損鎖 TP2，啟動 TP4 吊燈追蹤肥尾"})
+                        if qty <= 1e-12:
                             pos = 0; qty = 0.0; margin = 0.0; cool = 1
-                        elif bars_held >= 36 and qty > 0:
-                            fee = qty * p * fee_rate
-                            pnl = (entry_price - p) * qty - fee
-                            cash += max(0.0, margin + pnl)
-                            total_fees += fee
+                        elif tp_stage < 3 and bars_held >= 40:
+                            fee = qty * p * fee_rate; pnl = (entry_price - p) * qty - fee
+                            cash += max(0.0, margin + pnl); total_fees += fee
                             trades.append({"time": ts, "side": "cover", "price": round(p, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": round(pnl, 4), "reason": "時間止盈/平空"})
                             pos = 0; qty = 0.0; margin = 0.0; cool = 1
                         else:
-                            best = (entry_price - lo_p) / entry_price * 100.0
-                            peak_pct = max(peak_pct, best)
-                            if peak_pct >= 1.25:
+                            peak_px = min(peak_px, lo_p)
+                            peak_pct = max(peak_pct, (entry_price - peak_px) / entry_price * 100.0)
+                            if tp_stage >= 3:
+                                chand_sl = peak_px + max(entry_price * 0.0075, min(entry_price * 0.022, 1.25 * atr_val))
+                                sl_px = min(sl_px, chand_sl)
+                            elif peak_pct >= 1.25:
                                 sl_px = min(sl_px, entry_price * (1.0 - max(0.45, peak_pct - 1.0) / 100.0))
                 elif cool == 0 and adx[i] >= min_adx and atr_pct <= 5.5 and cash > 0:
                     long_reg = bool(ema20[i] > ema50[i] and ema50[i] > ema50[i - 6] and ema50[i] > ema100[i] and p > ema50[i])
@@ -1841,23 +1859,24 @@ def run_backtest(
                         or (z20[i - 1] >= 1.4 and z20[i] < z20[i - 1])
                     )
                     sl_d = max(3.4, min(4.8, atr_pct * 2.5)) / 100.0
-                    tp1_d = max(1.6, min(2.8, atr_pct * 0.95)) / 100.0
-                    tp2_d = max(4.8, min(7.5, atr_pct * 3.0)) / 100.0
+                    tp1_d = max(1.4, min(2.2, atr_pct * 0.95)) / 100.0
+                    tp2_d = max(2.8, min(4.4, atr_pct * 1.95)) / 100.0
+                    tp3_d = max(4.8, min(7.2, atr_pct * 3.15)) / 100.0
                     if long_reg and bull_sig:
                         fee = cash * fee_rate
-                        qty = (cash - fee) / p
+                        qty = (cash - fee) / p; orig_qty = qty
                         entry_price = p; cash = 0.0; total_fees += fee
-                        pos = 1; tp1_hit = False; peak_pct = 0.0; bars_held = 0
-                        sl_px = p * (1.0 - sl_d); tp1_px = p * (1.0 + tp1_d); tp2_px = p * (1.0 + tp2_d)
-                        trades.append({"time": ts, "side": "buy", "price": round(p, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None, "reason": f"💎 Medallion做多 (ADX={adx[i]:.0f}｜Z={z20[i]:.2f}σ｜MACD拐多)"})
+                        pos = 1; tp_stage = 0; peak_px = p; peak_pct = 0.0; bars_held = 0
+                        sl_px = p * (1.0 - sl_d); tp1_px = p * (1.0 + tp1_d); tp2_px = p * (1.0 + tp2_d); tp3_px = p * (1.0 + tp3_d)
+                        trades.append({"time": ts, "side": "buy", "price": round(p, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None, "reason": f"💎 Medallion做多 4階(TP1:{tp1_d*100:.1f}%/TP2:{tp2_d*100:.1f}%/TP3:{tp3_d*100:.1f}%/TP4吊燈)"})
                     elif short_reg and bear_sig:
                         fee = cash * fee_rate
-                        margin = cash - fee
-                        qty = margin / p
+                        margin = cash - fee; orig_margin = margin
+                        qty = margin / p; orig_qty = qty
                         entry_price = p; cash = 0.0; total_fees += fee
-                        pos = -1; tp1_hit = False; peak_pct = 0.0; bars_held = 0
-                        sl_px = p * (1.0 + sl_d); tp1_px = p * (1.0 - tp1_d); tp2_px = p * (1.0 - tp2_d)
-                        trades.append({"time": ts, "side": "short", "price": round(p, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None, "reason": f"💎 Medallion做空 (ADX={adx[i]:.0f}｜Z={z20[i]:+.2f}σ｜MACD拐空)"})
+                        pos = -1; tp_stage = 0; peak_px = p; peak_pct = 0.0; bars_held = 0
+                        sl_px = p * (1.0 + sl_d); tp1_px = p * (1.0 - tp1_d); tp2_px = p * (1.0 - tp2_d); tp3_px = p * (1.0 - tp3_d)
+                        trades.append({"time": ts, "side": "short", "price": round(p, 6), "qty": round(qty, 6), "fee": round(fee, 4), "pnl": None, "reason": f"💎 Medallion做空 4階(TP1:{tp1_d*100:.1f}%/TP2:{tp2_d*100:.1f}%/TP3:{tp3_d*100:.1f}%/TP4吊燈)"})
 
             cur_eq = cash + (qty * p if pos == 1 else (max(0.0, margin + (entry_price - p) * qty) if pos == -1 else 0.0))
             equity_curve.append({"time": ts, "equity": round(cur_eq, 4)})

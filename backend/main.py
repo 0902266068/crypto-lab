@@ -781,11 +781,12 @@ def api_ai_scan_all(req: ScanAllRequest, request: Request):
     return _run_scan(req)
 
 
-def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Optional[float] = None) -> Dict[str, Any]:
-    """Autonomous ratcheting trailing take-profit engine (works for both Long and Short).
-    - Once peak PnL >= trailing_activate_pct (default +1.5%), locks breakeven (+0.3%) and continuously ratchets SL.
-    - Tracks peak price at trailing_callback_pct (default 0.8%), auto-tightening to 0.75x callback when peak >= +5%.
-    - Never loosens SL once tightened (ratchet-only).
+def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Optional[float] = None, atr_pct: Optional[float] = None) -> Dict[str, Any]:
+    """Wall Street 4-Stage Ratcheting Trailing Stop + TP4 Chandelier ATR Exit:
+      - Stage 0 (pre-TP1): activates at +1.2%, locks >= +0.45% guaranteed net profit after fees.
+      - Stage 1 (TP1 30% banked): SL floor >= +0.45% (risk-free trade).
+      - Stage 2 (TP2 30% banked): SL floor >= +1.50% (TP1 locked).
+      - Stage 3 (TP3 20% banked -> TP4 20% Fat-Tail Runner): SL floor >= +3.00% (TP2 locked) + Chandelier ATR trailing!
     """
     avg_p = float(pos.get("avg_price") or 0)
     pos_side = pos.get("side", "long")
@@ -796,6 +797,10 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
     enabled = bool(AUTO_CFG.get("trailing_enabled", True))
     act_pct = max(0.8, float(AUTO_CFG.get("trailing_activate_pct", 1.2)))
     cb_pct = max(0.5, float(AUTO_CFG.get("trailing_callback_pct", 1.0)))
+    tp_stage = int(pos.get("tp_stage") or (1 if pos.get("tp1_scaled") else 0))
+
+    # Stage-guaranteed minimum locked profit floor (%)
+    stage_floor_pct = 3.00 if tp_stage >= 3 else (1.50 if tp_stage == 2 else 0.45)
 
     cur_sl = pos.get("sl_price")
     base_sl = float(cur_sl) if cur_sl else fallback_sl
@@ -805,8 +810,11 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         prev_peak_px = float(pos.get("peak_price") or avg_p)
         peak_price = min(prev_peak_px, price)
         peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct, (avg_p - peak_price) / avg_p * 100.0)
-        trailing_active = bool(pos.get("trailing_active")) or (enabled and peak_pnl >= act_pct)
-        if peak_pnl >= 5.0:
+        trailing_active = bool(pos.get("trailing_active")) or tp_stage >= 1 or (enabled and peak_pnl >= act_pct)
+        if tp_stage >= 3:
+            # TP4 Chandelier ATR Exit: Peak + max(0.75%, min(2.0%, 1.25 * ATR%))
+            eff_cb = round(max(0.75, min(2.0, float(atr_pct) * 1.25)), 2) if (atr_pct and atr_pct > 0) else 0.90
+        elif peak_pnl >= 5.0:
             eff_cb = max(0.65, round(cb_pct * 0.65, 2))
         elif peak_pnl >= 2.5:
             eff_cb = max(0.90, round(cb_pct * 0.95, 2))
@@ -815,7 +823,7 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         new_sl = base_sl
         locked_pnl = None
         if enabled and trailing_active:
-            be_px = avg_p * 0.9955  # +0.45% minimum locked profit (guaranteed net win after 0.2% fees!)
+            be_px = avg_p * (1.0 - stage_floor_pct / 100.0)
             trail_px = peak_price * (1.0 + eff_cb / 100.0)
             cand_sl = round(min(be_px, trail_px), 10)
             new_sl = round(min(base_sl, cand_sl), 10) if base_sl else cand_sl
@@ -826,8 +834,10 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         prev_peak_px = float(pos.get("peak_price") or avg_p)
         peak_price = max(prev_peak_px, price)
         peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct, (peak_price - avg_p) / avg_p * 100.0)
-        trailing_active = bool(pos.get("trailing_active")) or (enabled and peak_pnl >= act_pct)
-        if peak_pnl >= 5.0:
+        trailing_active = bool(pos.get("trailing_active")) or tp_stage >= 1 or (enabled and peak_pnl >= act_pct)
+        if tp_stage >= 3:
+            eff_cb = round(max(0.75, min(2.0, float(atr_pct) * 1.25)), 2) if (atr_pct and atr_pct > 0) else 0.90
+        elif peak_pnl >= 5.0:
             eff_cb = max(0.65, round(cb_pct * 0.65, 2))
         elif peak_pnl >= 2.5:
             eff_cb = max(0.90, round(cb_pct * 0.95, 2))
@@ -836,7 +846,7 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         new_sl = base_sl
         locked_pnl = None
         if enabled and trailing_active:
-            be_px = avg_p * 1.0045  # +0.45% minimum locked profit (guaranteed net win after 0.2% fees!)
+            be_px = avg_p * (1.0 + stage_floor_pct / 100.0)
             trail_px = peak_price * (1.0 - eff_cb / 100.0)
             cand_sl = round(max(be_px, trail_px), 10)
             new_sl = round(max(base_sl, cand_sl), 10) if base_sl else cand_sl
@@ -1269,7 +1279,7 @@ def _apply_scan(req: ScanAllRequest, rows):
         if pos and pos["qty"] > 0 and pos_side == "long":
             avg_p = float(pos["avg_price"])
             fallback_sl = round(min(fib_786 * 0.995, avg_p * 0.96), 10) if fib_786 else round(avg_p * 0.96, 10)
-            tr = _compute_trailing_state(pos, price, fallback_sl)
+            tr = _compute_trailing_state(pos, price, fallback_sl, atr_pct=r.get("tv_atr_pct"))
             pnl_pct, peak_pnl, new_sl = tr["pnl_pct"], tr["peak_pnl"], tr["sl_price"]
             dyn_tp = pos.get("tp_price")
             new_tp = dyn_tp or (round(fib_236, 10) if (fib_236 and fib_236 > avg_p * 1.015) else round(avg_p * 1.06, 10))
@@ -1305,7 +1315,7 @@ def _apply_scan(req: ScanAllRequest, rows):
         elif pos and pos["qty"] > 0 and pos_side == "short":
             avg_p = float(pos["avg_price"])
             fallback_sl = round(min(fb_786 * 1.005, avg_p * 1.035), 10) if fb_786 else round(avg_p * 1.035, 10)
-            tr = _compute_trailing_state(pos, price, fallback_sl)
+            tr = _compute_trailing_state(pos, price, fallback_sl, atr_pct=r.get("tv_atr_pct"))
             pnl_pct, peak_pnl, new_sl = tr["pnl_pct"], tr["peak_pnl"], tr["sl_price"]
             dyn_tp = pos.get("tp_price")
             new_tp = dyn_tp or (round(fb_236, 10) if (fb_236 and fb_236 < avg_p * 0.982) else round(avg_p * 0.94, 10))
@@ -1774,11 +1784,11 @@ def _ms_patrol_tick(sym: str, price: float, event_ms: int = 0) -> None:
     pos_side = pos.get("side", "long")
     avg_p = float(pos.get("avg_price") or 0)
     dyn_tp = pos.get("tp_price")
-    tr = _compute_trailing_state(pos, price)
-    pnl_pct, new_sl = tr["pnl_pct"], tr["sl_price"]
-
     with _SNAP_LOCK:
         snap = _CRYPTO_SNAPSHOT.get(sym) or {}
+    atr_v = snap.get("tv_atr_pct")
+    tr = _compute_trailing_state(pos, price, atr_pct=atr_v)
+    pnl_pct, new_sl = tr["pnl_pct"], tr["sl_price"]
     fib = snap.get("fibonacci") or {}
     fib_236, fib_786 = fib.get("0.236"), fib.get("0.786")
     fb = snap.get("fibonacci_bounce") or {}
@@ -1814,47 +1824,75 @@ def _ms_patrol_tick(sym: str, price: float, event_ms: int = 0) -> None:
         if tr["trailing_active"] and new_sl and binance_client.BINANCE_CFG.get("live_enabled"):
             threading.Thread(target=binance_client.sync_binance_trailing_sl, args=(sym, new_sl), daemon=True).start()
 
-    # 2b. Wall Street Medallion 65% Partial TP1 Scale-Out at +1.7% (locks guaranteed winning trade + rides 35% runner!)
-    if not pos.get("tp1_scaled") and pnl_pct >= 1.7 and avg_p > 0:
-        with _MS_CLOSE_LOCK:
-            if f"tp1:{sym}" not in _MS_CLOSE_INFLIGHT:
-                _MS_CLOSE_INFLIGHT.add(f"tp1:{sym}")
+    # 2b. Wall Street 4-Stage Profit Harvesting (TP1 30% @ +1.5% -> TP2 30% @ +3.0% -> TP3 20% @ +5.0% -> TP4 20% Chandelier ATR Runner)
+    tp_stage = int(pos.get("tp_stage") or (1 if pos.get("tp1_scaled") else 0))
+    if avg_p > 0 and tp_stage < 3:
+        a_p = float(atr_v) if (atr_v and float(atr_v) > 0) else 1.6
+        t1_pct = round(max(1.4, min(2.0, a_p * 0.95)), 2)
+        t2_pct = round(max(2.8, min(4.0, a_p * 1.90)), 2)
+        t3_pct = round(max(4.8, min(6.5, a_p * 3.10)), 2)
 
-                def _exec_tp1(s=sym, side_p=pos_side, px=price, ap=avg_p):
-                    try:
-                        close_side = "cover" if side_p == "short" else "sell"
-                        lbl = "空單" if side_p == "short" else "多單"
-                        with TRADE_LOCK:
-                            cur_st = load_state()
-                            cur_pos = (cur_st.get("positions") or {}).get(s)
-                            if not cur_pos or cur_pos.get("tp1_scaled") or float(cur_pos.get("qty") or 0) <= 0:
-                                return
-                            mkt = cur_pos.get("market") or ("crypto" if s.endswith("USDT") else "us")
-                            part_amt = float(cur_pos["qty"]) * 0.65 * px
-                            cur_st = execute_paper_trade(
-                                market=mkt, symbol=s, side=close_side, price=px, amount=part_amt,
-                                note=f"[💎Medallion TP1分批65%落袋] 浮盈達+1.7%，先收65%勝果＋剩餘35%鎖+0.45%保本奔跑",
-                            )
-                            be_sl = round(ap * (0.9955 if side_p == "short" else 1.0045), 10)
-                            update_position_meta(s, tp1_scaled=True, sl_price=be_sl, trailing_active=True, locked_pnl_pct=0.45)
-                        acts = [f"💎 TP1分批65% {lbl} {s} @ {px}（剩餘35%保本奔跑）"]
-                        if mkt == "crypto" and binance_client.BINANCE_CFG.get("live_enabled"):
-                            try:
-                                ok_bn, msg_bn = binance_client.mirror_trade_to_binance(s, close_side, px, partial_ratio=0.65)
-                                if ok_bn:
-                                    acts.append(msg_bn)
-                                binance_client.sync_binance_trailing_sl(s, be_sl)
-                            except Exception:
-                                pass
-                        _record_actions(acts)
-                    except Exception as e:
-                        print(f"[ms-tp1] {s} error: {e}")
-                    finally:
-                        with _MS_CLOSE_LOCK:
-                            _MS_CLOSE_INFLIGHT.discard(f"tp1:{s}")
+        next_stage = None
+        if tp_stage == 0 and pnl_pct >= t1_pct:
+            next_stage = (1, 0.30, 0.45, f"TP1 (+{t1_pct}%) 落袋 30% → 止損移至 +0.45% 淨利保本")
+        elif tp_stage == 1 and pnl_pct >= t2_pct:
+            next_stage = (2, 0.4286, 1.50, f"TP2 (+{t2_pct}%) 再落袋 30% → 止損上移鎖在 +1.50% (TP1)")
+        elif tp_stage == 2 and pnl_pct >= t3_pct:
+            next_stage = (3, 0.50, 3.00, f"TP3 (+{t3_pct}%) 再落袋 20% → 止損鎖 +3.00% (TP2)，啟動 TP4 20% 吊燈追蹤肥尾")
 
-                threading.Thread(target=_exec_tp1, daemon=True, name=f"ms-tp1-{sym}").start()
-                return
+        if next_stage is not None:
+            st_num, close_frac, lock_pct, desc_txt = next_stage
+            lock_key = f"tp{st_num}:{sym}"
+            with _MS_CLOSE_LOCK:
+                if lock_key not in _MS_CLOSE_INFLIGHT:
+                    _MS_CLOSE_INFLIGHT.add(lock_key)
+
+                    def _exec_stage_tp(s=sym, side_p=pos_side, px=price, ap=avg_p, sn=st_num, cf=close_frac, lp=lock_pct, dtxt=desc_txt, lk=lock_key):
+                        try:
+                            close_side = "cover" if side_p == "short" else "sell"
+                            lbl = "空單" if side_p == "short" else "多單"
+                            with TRADE_LOCK:
+                                cur_st = load_state()
+                                cur_pos = (cur_st.get("positions") or {}).get(s)
+                                cur_stage = int((cur_pos or {}).get("tp_stage") or (1 if (cur_pos or {}).get("tp1_scaled") else 0))
+                                if not cur_pos or cur_stage >= sn or float(cur_pos.get("qty") or 0) <= 0:
+                                    return
+                                mkt = cur_pos.get("market") or ("crypto" if s.endswith("USDT") else "us")
+                                part_amt = float(cur_pos["qty"]) * cf * px
+                                cur_st = execute_paper_trade(
+                                    market=mkt, symbol=s, side=close_side, price=px, amount=part_amt,
+                                    note=f"[💎華爾街4階 {dtxt}]",
+                                )
+                                new_lock_sl = round(ap * (1.0 - lp / 100.0 if side_p == "short" else 1.0 + lp / 100.0), 10)
+                                prev_sl = cur_pos.get("sl_price")
+                                if prev_sl:
+                                    new_lock_sl = min(float(prev_sl), new_lock_sl) if side_p == "short" else max(float(prev_sl), new_lock_sl)
+                                update_position_meta(
+                                    s,
+                                    tp1_scaled=True,
+                                    tp_stage=sn,
+                                    sl_price=round(new_lock_sl, 10),
+                                    trailing_active=True,
+                                    locked_pnl_pct=lp,
+                                )
+                            acts = [f"💎 {lbl} {s} @ {px}｜{dtxt}"]
+                            if mkt == "crypto" and binance_client.BINANCE_CFG.get("live_enabled"):
+                                try:
+                                    ok_bn, msg_bn = binance_client.mirror_trade_to_binance(s, close_side, px, partial_ratio=cf)
+                                    if ok_bn:
+                                        acts.append(msg_bn)
+                                    binance_client.sync_binance_trailing_sl(s, new_lock_sl)
+                                except Exception:
+                                    pass
+                            _record_actions(acts)
+                        except Exception as e:
+                            print(f"[ms-tp{sn}] {s} error: {e}")
+                        finally:
+                            with _MS_CLOSE_LOCK:
+                                _MS_CLOSE_INFLIGHT.discard(lk)
+
+                    threading.Thread(target=_exec_stage_tp, daemon=True, name=f"ms-tp{st_num}-{sym}").start()
+                    return
 
     # 3. Direct Millisecond Stop-Loss / Trailing Take-Profit / Target Close (zero scan-lock wait!)
     close_reason = ""
@@ -2249,6 +2287,13 @@ def _patrol_single_position(sym: str, pos: Dict[str, Any], state: Dict[str, Any]
             elif pos_side == "long" and ntp >= avg_p * 1.018 and ntp > price:
                 updates["tp_price"] = round(ntp, 10)
         update_position_meta(sym, **updates)
+        # Sync AI's autonomous tightened stop-loss directly to Binance Algo STOP_MARKET SL!
+        if updates.get("sl_price") and mkt == "crypto" and binance_client.BINANCE_CFG.get("live_enabled"):
+            threading.Thread(
+                target=binance_client.sync_binance_trailing_sl,
+                args=(sym, float(updates["sl_price"])),
+                daemon=True,
+            ).start()
     return rev_item, act_txt
 
 

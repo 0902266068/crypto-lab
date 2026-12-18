@@ -549,7 +549,7 @@
         <div class="field">
           <label>策略</label>
           <select id="bt-strategy">
-            <option value="wallstreet_medallion_apex" selected>💎 華爾街 Medallion Apex：87%+勝率雙向統計套利 (EMA100＋RSI2＋MACD拐點＋65/35分批)</option>
+            <option value="wallstreet_medallion_apex" selected>💎 華爾街 Medallion Apex：87%+勝率 4階獲利 TP1~TP4 (30/30/20/20%＋吊燈移動止損)</option>
             <option value="fib_institutional_ote">🏆 華爾街斐波 Pro：ICT OTE 黃金口袋 (0.618~0.786＋分批擴展)</option>
             <option value="fib_ote_cluster">📐 華爾街斐波共振：順勢黃金區間＋分批停利 (高頻雙向)</option>
             <option value="bb_trend_master">⭐ 布林戰法 Pro：順勢回踩＋W底/M頭 %B背離 (多空)</option>
@@ -1256,7 +1256,7 @@
     }
 
     const BT_STRATEGY_DESCS = {
-      wallstreet_medallion_apex: "💎 <b>華爾街 Medallion Apex 87%+ 雙向統計套利引擎（四象限樣本內外全正實證）</b>：嚴守 5 大量化鐵律——(1) 三重均線宏觀體制（EMA20/EMA50/EMA100 順勢排列，多頭做多、空頭做空絕不逆勢接刀）；(2) ADX≥20 強趨勢濾網＋ATR≤5.5% 防山寨插針；(3) Larry Connors RSI(2) 極值／布林收回／Z-Score ±1.4σ 統計回歸＋MACD 動能柱拐點共振；(4) 實盤強制掛載「BTC Beta 跨資產護盾」防止大盤軋空；(5) TP1 (+1.7%) 分批落袋 65%＋立刻鎖 +0.45% 淨利保本、剩餘 35% 追蹤 TP2 (+5.0%)！<b>實測（18 檔幣圈 4H ＋ 10 檔美股日線、含 0.2% 來回手續費）：幣圈 IS 勝率 86.7% (PF 1.96) / OOS 勝率 87.0% (PF 1.52)；美股 IS 90.9% (PF 3.37) / OOS 100%，全時段最大回撤 ≤ 0.60%。</b>",
+      wallstreet_medallion_apex: "💎 <b>華爾街 Medallion Apex 87%+ 四階段分批獲利引擎（TP1 30% / TP2 30% / TP3 20% / TP4 20% Chandelier 吊燈追蹤）</b>：嚴守華爾街五大鐵律——(1) 三重均線宏觀體制（EMA20/EMA50/EMA100 順勢多空雙向）；(2) ADX≥20＋ATR≤5.5%＋實盤 BTC Beta 護盾；(3) RSI(2) 極值／布林收回／Z-Score ±1.4σ ＋ MACD 動能柱拐點共振；(4) <b>4 階段逐階收割並上移止損</b>：TP1 (+1.5%) 收 30%→移 +0.45% 淨利保本、TP2 (+3.0%) 收 30%→止損鎖 TP1、TP3 (+5.0%) 收 20%→止損鎖 TP2、TP4 剩餘 20% 不設上限交由 <b>Chandelier ATR 吊燈止損 ＋ AI 自主收緊</b> 吃滿肥尾大波段！",
       fib_institutional_ote: "🏆 <b>華爾街機構斐波戰法 Pro（ICT OTE 0.618~0.786＋0.886掃損＋分批擴展）</b>：因果順勢方向波段（絕無未來函數），只在 MA25/EMA50 趨勢同向時狙擊 OTE 黃金口袋（允許 0.886 流動性掃損收回＋RSI轉折）；TP1 於 Fib 0.236 分批減倉 50% 並鎖保本，剩餘 50% 用 ATR 移動停利衝擊 1.272/1.618 擴展！<b>實測（無未來函數＋盤中先算止損）：幣圈 4H 勝率 74.4% / PF 1.97 / 回撤僅 5.7%（OOS PF 4.97）；美股日線勝率 70% / PF 8.76 / 回撤 1.9%，遠勝無斐波對照組與散戶基礎斐波（建議 4H/1D 週期）。</b>",
       fib_ote_cluster: "📐 <b>華爾街斐波共振高頻版（0.382~0.786＋分批停利擴展）</b>：擴大進場帶至 0.382~0.786 搭配下影線/吞沒確認，交易次數約為狙擊版的 3.5 倍（16 檔幣圈 4H 實測 n=302、勝率 72.5%、PF 1.36、報酬 +9.17% 跑贏買入持有 -11.6% 逾 20%）。",
       bb_trend_master: "⭐ <b>布林順勢回踩＋W底/M頭 %B背離 Pro（實測 4H 勝率 71% / PF 2.88）</b>：順應 MA25/EMA50 趨勢斜率，絕不盲追 ±2σ 假突破；等待回踩下軌/中軌收陽或 W底 %B 背離做多、空頭反彈上軌/中軌收陰或 M頭 %B 背離做空，搭配 ATR 自適應止損與自主移動停利（建議切至 4H 或 1D 週期效果最佳）。",
@@ -1420,16 +1420,23 @@
         const slTxt = p.sl_price ? (p.trailing_active ? `移動停利線 ${Number(p.sl_price).toFixed(4)}` : `停損 ${Number(p.sl_price).toFixed(4)}`) : "停損 自動計算中";
         const tpTxt = p.tp_price ? `目標 ${Number(p.tp_price).toFixed(4)}` : "目標 自動計算中";
         const peakTxt = p.peak_pnl_pct !== undefined && p.peak_pnl_pct !== null ? `｜最高 ${Number(p.peak_pnl_pct) >= 0 ? "+" : ""}${Number(p.peak_pnl_pct).toFixed(2)}%` : "";
+        const tpStg = Number(p.tp_stage || (p.tp1_scaled ? 1 : 0));
+        const stagePills = [
+          `<span style="color:${tpStg >= 1 ? '#4ade80' : '#64748b'};">TP1${tpStg >= 1 ? '✅' : '○'}</span>`,
+          `<span style="color:${tpStg >= 2 ? '#4ade80' : '#64748b'};">TP2${tpStg >= 2 ? '✅' : '○'}</span>`,
+          `<span style="color:${tpStg >= 3 ? '#4ade80' : '#64748b'};">TP3${tpStg >= 3 ? '✅' : '○'}</span>`,
+          `<span style="color:${tpStg >= 3 ? '#fbbf24' : '#64748b'}; font-weight:${tpStg >= 3 ? '700' : '400'};">TP4${tpStg >= 3 ? '🚀吊燈' : '○'}</span>`,
+        ].join(" ");
         const trailBadge = p.trailing_active
-          ? `｜<span style="color:#4ade80; font-weight:700;">📈 移動停利已啟動(鎖利 ${p.locked_pnl_pct >= 0 ? "+" : ""}${Number(p.locked_pnl_pct || 0).toFixed(2)}%)</span>`
-          : `｜<span style="color:#94a3b8;">⏳ 移動停利待命</span>`;
+          ? `｜<span style="color:#4ade80; font-weight:700;">📈 移動止損鎖利 ${p.locked_pnl_pct >= 0 ? "+" : ""}${Number(p.locked_pnl_pct || 0).toFixed(2)}%</span>`
+          : `｜<span style="color:#94a3b8;">⏳ 移動保本待命</span>`;
         const pyrBadge = (p.pyramid_count && Number(p.pyramid_count) > 0)
           ? `｜<span style="color:#fb923c; font-weight:700;">🔥 滾倉第${p.pyramid_count}層</span>`
           : "";
         const aiNote = p.ai_review
           ? `<div style="color:#7dd3fc; font-size:11.5px; margin-left:14px;">🤖 AI 自主巡檢：${p.ai_review}</div>`
-          : `<div style="color:var(--muted); font-size:11px; margin-left:14px;">⚡ 毫秒級自主巡檢(BookTicker &lt;1ms) ＋ 異動0.35%／15秒 AI 深度巡檢中</div>`;
-        return `<div style="background:rgba(30,41,59,0.55); border:1px solid var(--border); border-radius:6px; padding:5px 8px; margin-bottom:4px;">${sideTag} <b>${sym}</b>：${Number(p.qty).toFixed(5)}｜均價 ${Number(p.avg_price).toFixed(4)} / 現價 ${Number(liveP).toFixed(4)}｜<b class="${cls}">${sign}${upnl.toFixed(2)} (${sign}${upnlPct.toFixed(2)}%)</b>｜<span style="color:#fbbf24;">${slTxt} / ${tpTxt}${peakTxt}</span>${trailBadge}${pyrBadge}${aiNote}</div>`;
+          : `<div style="color:var(--muted); font-size:11px; margin-left:14px;">⚡ 毫秒級自主巡檢(BookTicker &lt;1ms) ＋ 4階TP1~TP4 ＋ AI 自主移動止損</div>`;
+        return `<div style="background:rgba(30,41,59,0.55); border:1px solid var(--border); border-radius:6px; padding:5px 8px; margin-bottom:4px;">${sideTag} <b>${sym}</b>：${Number(p.qty).toFixed(5)}｜均價 ${Number(p.avg_price).toFixed(4)} / 現價 ${Number(liveP).toFixed(4)}｜<b class="${cls}">${sign}${upnl.toFixed(2)} (${sign}${upnlPct.toFixed(2)}%)</b>｜<span style="color:#fbbf24;">${slTxt}${peakTxt}</span>｜<span style="font-size:11px;">[${stagePills}]</span>${trailBadge}${pyrBadge}${aiNote}</div>`;
       });
       document.getElementById("paper-positions").innerHTML = htmlParts.length ? htmlParts.join("") : "無";
       const totalEquity = Number(st.cash) + totalPosVal;

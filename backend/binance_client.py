@@ -317,7 +317,9 @@ def update_config(
         if auto_leverage is not None:
             BINANCE_CFG["auto_leverage"] = bool(auto_leverage)
         if leverage is not None:
-            BINANCE_CFG["leverage"] = max(1, min(3, int(leverage)))
+            BINANCE_CFG["leverage"] = max(1, min(10, int(leverage)))
+            if BINANCE_CFG["leverage"] > 3 and not BINANCE_CFG.get("auto_leverage", True):
+                BINANCE_CFG["place_native_sl"] = True  # Mandatory exchange-side Algo SL for >3x leverage!
         if daily_loss_limit_usdt is not None:
             val = float(daily_loss_limit_usdt)
             BINANCE_CFG["daily_loss_limit_usdt"] = round(min(-1.0, max(-50.0, -abs(val))), 2)
@@ -619,8 +621,8 @@ def ensure_user_stream_started() -> None:
 
 
 def _ensure_isolated_and_leverage(symbol: str, leverage: int) -> Tuple[bool, str]:
-    """Force ISOLATED margin mode and set leverage (1x~3x) on Binance USDT-M symbol."""
-    lev = max(1, min(3, int(leverage)))
+    """Force ISOLATED margin mode and set leverage (1x~10x) on Binance USDT-M symbol."""
+    lev = max(1, min(10, int(leverage)))
     # Ignore -4046 ("No need to change margin type")
     _, m_err = _request("POST", "/fapi/v1/marginType", params={"symbol": symbol, "marginType": "ISOLATED"}, auth=True)
     if m_err and "-4046" not in m_err and "No need to change margin type" not in m_err:
@@ -631,28 +633,29 @@ def _ensure_isolated_and_leverage(symbol: str, leverage: int) -> Tuple[bool, str
 
 
 def _place_native_sl(symbol: str, sl_side: str, sl_price: float, meta: Dict[str, Any]) -> Tuple[Optional[int], str]:
-    """Place exchange-native STOP_MARKET closePosition=true stop-loss on Binance."""
+    """Place exchange-native STOP_MARKET closePosition=true stop-loss via Binance Algo Order API (/fapi/v1/algoOrder)."""
     stop_str = _round_step(sl_price, meta["tick_size"])
     res, err = _request(
         "POST",
-        "/fapi/v1/order",
+        "/fapi/v1/algoOrder",
         params={
+            "algoType": "CONDITIONAL",
             "symbol": symbol,
             "side": sl_side,
             "type": "STOP_MARKET",
-            "stopPrice": stop_str,
+            "triggerPrice": stop_str,
             "closePosition": "true",
             "workingType": "MARK_PRICE",
         },
         auth=True,
     )
-    oid = res.get("orderId") if isinstance(res, dict) else None
-    _audit("LIVE_SL_ATTACH", {"symbol": symbol, "side": sl_side, "stopPrice": stop_str, "orderId": oid, "ok": not err, "err": err})
-    return oid, err
+    aid = (res.get("algoId") or res.get("orderId")) if isinstance(res, dict) else None
+    _audit("LIVE_SL_ATTACH", {"symbol": symbol, "side": sl_side, "triggerPrice": stop_str, "algoId": aid, "ok": not err, "err": err})
+    return aid, err
 
 
 def sync_binance_trailing_sl(symbol: str, new_sl_price: float) -> Tuple[bool, str]:
-    """Move Binance exchange-side STOP_MARKET SL to lock breakeven & trail profit automatically."""
+    """Move Binance exchange-side Algo STOP_MARKET SL to lock breakeven & trail profit automatically."""
     if not BINANCE_CFG.get("live_enabled") or not BINANCE_CFG.get("place_native_sl"):
         return False, "inactive"
     sym = (symbol or "").upper()
@@ -668,14 +671,15 @@ def sync_binance_trailing_sl(symbol: str, new_sl_price: float) -> Tuple[bool, st
     if not meta:
         return False, "no_meta"
 
-    # Place new SL first, then cancel old SL (so position is NEVER unprotected even for 1ms)
-    new_oid, err = _place_native_sl(sym, rec["side"], new_sl_price, meta)
-    if err or not new_oid:
+    # Place new Algo SL first, then cancel old Algo SL (so position is NEVER unprotected even for 1ms)
+    new_aid, err = _place_native_sl(sym, rec["side"], new_sl_price, meta)
+    if err or not new_aid:
         return False, err
-    old_oid = rec.get("orderId")
-    if old_oid:
-        _request("DELETE", "/fapi/v1/order", params={"symbol": sym, "orderId": old_oid}, auth=True)
-    rec["orderId"] = new_oid
+    old_aid = rec.get("algoId") or rec.get("orderId")
+    if old_aid:
+        _request("DELETE", "/fapi/v1/algoOrder", params={"symbol": sym, "algoId": old_aid}, auth=True)
+    rec["algoId"] = new_aid
+    rec["orderId"] = new_aid
     rec["last_sl"] = new_sl_price
     rec["last_ts"] = now
     return True, ""
@@ -703,8 +707,8 @@ def mirror_trade_to_binance(
         order_usdt = min(float(BINANCE_CFG["order_usdt"]), float(BINANCE_CFG["max_order_usdt"]), 50.0)
         max_pos = int(BINANCE_CFG["max_positions"])
         auto_lev = bool(BINANCE_CFG.get("auto_leverage", True))
-        manual_lev = max(1, min(3, int(BINANCE_CFG["leverage"])))
-        place_sl = bool(BINANCE_CFG["place_native_sl"])
+        manual_lev = max(1, min(10, int(BINANCE_CFG["leverage"])))
+        place_sl = bool(BINANCE_CFG["place_native_sl"]) or (not auto_lev and manual_lev > 3)
 
     sym = (symbol or "").upper().strip()
     meta = get_futures_symbols().get(sym)
@@ -767,9 +771,9 @@ def mirror_trade_to_binance(
 
         if place_sl and sl_price and sl_price > 0:
             sl_side = "SELL" if action == "buy" else "BUY"
-            oid, _ = _place_native_sl(sym, sl_side, sl_price, meta)
-            if oid:
-                _ACTIVE_SL_ORDERS[sym] = {"orderId": oid, "last_sl": sl_price, "last_ts": time.time(), "side": sl_side}
+            aid, _ = _place_native_sl(sym, sl_side, sl_price, meta)
+            if aid:
+                _ACTIVE_SL_ORDERS[sym] = {"algoId": aid, "orderId": aid, "last_sl": sl_price, "last_ts": time.time(), "side": sl_side}
         return True, f"幣安實盤已{('做多' if action=='buy' else '做空')} {sym} x {qty_str} ({lev_note} / ~{notional:.1f} USDT)"
 
     elif action in ("sell", "cover"):
@@ -808,6 +812,7 @@ def mirror_trade_to_binance(
         if ratio >= 0.99:
             _ACTIVE_SL_ORDERS.pop(sym, None)
             _request("DELETE", "/fapi/v1/allOpenOrders", params={"symbol": sym}, auth=True)
+            _request("DELETE", "/fapi/v1/algoOpenOrders", params={"symbol": sym}, auth=True)
             return True, f"幣安實盤已平倉 {sym} x {qty_str}"
         return True, f"💎 幣安實盤已分批停利 {int(ratio*100)}% {sym} x {qty_str}（剩餘倉位自動移動保本）"
 

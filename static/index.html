@@ -713,11 +713,14 @@
         <div class="field"><label>單筆保證金 (USDT)</label><input id="px-order-usdt" type="number" min="5" max="50" step="any" value="15" style="width:92px;" /></div>
         <div class="field"><label>最大持倉檔數</label><input id="px-max-pos" type="number" min="1" max="5" value="2" style="width:76px;" /></div>
         <div class="field"><label>槓桿模式 (逐倉)</label>
-          <select id="px-lev" style="width:168px;">
+          <select id="px-lev" style="width:176px;">
             <option value="auto" selected>🤖 AI自動控管 (1x~3x保本)</option>
             <option value="1">手動 1x 最穩</option>
             <option value="2">手動 2x 平衡</option>
-            <option value="3">手動 3x 上限</option>
+            <option value="3">手動 3x 進取</option>
+            <option value="5">手動 5x 中高風險</option>
+            <option value="8">手動 8x 高風險</option>
+            <option value="10">手動 10x 極高風險(必掛止損)</option>
           </select>
         </div>
         <div class="field"><label>單日熔斷 (USDT)</label><input id="px-loss-lim" type="number" min="-50" max="-1" step="0.5" value="-3.5" style="width:90px;" /></div>

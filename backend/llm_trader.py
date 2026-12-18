@@ -151,14 +151,14 @@ def format_ai_memory() -> str:
     return "\n".join(lines) if lines else "（尚無累積守則，平倉後將自動複盤學習）"
 
 
-_FREELM_LAST_OK: Dict[str, str] = {"model": "claude-haiku-4-5"}
+_FREELM_LAST_OK: Dict[str, str] = {"model": "auto"}
 _FREELM_PAUSED: Dict[str, float] = {}  # model -> resume_ts (skip 429-paused / timed-out models for 15-30m)
 _FREELM_SEM = threading.Semaphore(2)   # prevent burst requests from crashing local FreeLLMAPI.exe
-_OLLAMA_CPU_LOCK = threading.Lock()    # serialize 0%-GPU CPU-only fallback calls cleanly
+_OLLAMA_CPU_LOCK = threading.Lock()    # serialize local GPU/CPU fallback calls cleanly
 _AI_ENGINE_LOCK = threading.Lock()
 _AI_ENGINE_STATE: Dict[str, Any] = {
     "active_backend": "freellmapi",
-    "active_model": "claude-haiku-4-5",
+    "active_model": "auto",
     "freellm_healthy": True,
     "next_probe_ts": 0.0,
     "last_switch_ts": 0,
@@ -166,14 +166,14 @@ _AI_ENGINE_STATE: Dict[str, Any] = {
     "failover_count": 0,
 }
 _FREELM_POOL = (
+    "auto",
+    "claude-sonnet-4-5",
     "claude-haiku-4-5",
-    "claude-haiku-4.5",
+    "free-router",
     "glyph-cluster",
     "nemotron-3.5-super-vl",
     "nemotron-3.5-lightning",
     "mistral-small-3.2-24b",
-    "gemma-4-31b-heretic",
-    "free-router",
     "qwen3.5-9b",
     "gpt-oss-20b",
     "llama-3.3-70b",
@@ -200,7 +200,7 @@ def _freellm_candidates(preferred: str = "") -> List[str]:
     active, cooling = [], []
     for m_id in raw:
         m_id = (m_id or "").strip()
-        if not m_id or m_id in ("auto:fast", "auto") or m_id in active or m_id in cooling:
+        if not m_id or m_id == "auto:fast" or m_id in active or m_id in cooling:
             continue
         if _FREELM_PAUSED.get(m_id, 0.0) > now:
             cooling.append(m_id)
@@ -239,7 +239,7 @@ def freellm_chat_json(
         per_try_timeout = min(max(timeout, 9.0), 12.0)
         with _FREELM_SEM:
             with httpx.Client(timeout=per_try_timeout) as client:
-                for use_model in candidates[:2]:
+                for use_model in candidates[:3]:
                     try:
                         req_body: Dict[str, Any] = {
                             "model": use_model,
@@ -770,51 +770,39 @@ def sync_local_ollama_trader_model(
         use_base = lora_trainer.get_active_lora_base_model(fallback=use_base)
 
     kb = load_history_kb()
-    rules_txt = "\n".join(f"{i+1}. {r}" for i, r in enumerate((mem.get("rules") or [])[:10]))
-    know_txt = "\n".join(f"- {k}" for k in (mem.get("knowledge") or [])[:8])
-    revs_txt = "\n".join(
-        f"- {rv.get('summary','')}"
-        for rv in (mem.get("reviews") or [])[:3]
-        if rv.get("summary")
-    )
-    quant_txt = "\n".join(f"- {str(q)[:95]}" for q in (kb.get("quant_studies") or [])[:5])
+    rules_txt = "\n".join(f"{i+1}. {r}" for i, r in enumerate((mem.get("rules") or [])[:8]))
+    know_txt = "\n".join(f"- {k}" for k in (mem.get("knowledge") or [])[:6])
+    quant_txt = "\n".join(f"- {str(q)[:70]}" for q in (kb.get("quant_studies") or [])[:5])
     cycles_txt = "\n".join(
-        f"- {c.get('name')}({c.get('span')})：{str(c.get('ai_rule') or '')[:85]}"
+        f"- {c.get('name')}({c.get('span')})：{str(c.get('ai_rule') or '')[:55]}"
         for c in (kb.get("macro_cycles") or [])[:5]
     )
     pillars_txt = "\n".join(
-        f"- {p.get('pillar')}：{str(p.get('execution_essence') or '')[:95]}"
+        f"- {p.get('pillar')}：{str(p.get('execution_essence') or '')[:55]}"
         for p in (kb.get("math_trading_pillars") or [])[:12]
     )
     ev_examples = "\n".join(
-        f"- [{ev.get('period')} {ev.get('title')}] {ev.get('magnitude')}｜{str(ev.get('trading_example') or '')[:65]}"
-        for ev in (kb.get("events") or [])[:14]
+        f"- [{ev.get('period')} {ev.get('title')}] {ev.get('magnitude')}｜{str(ev.get('trading_example') or '')[:42]}"
+        for ev in (kb.get("events") or [])[:10]
     )
     use_ctx = int(env.get("OLLAMA_NUM_CTX") or 8192)
-    system_prompt = f"""你是專屬的華爾街量化基金等級順勢多空操盤 AI（{target_model}），精通 Medallion Apex（EMA20/50/100+RSI2+MACD）、四段階梯停利(TP1-TP4)＋Chandelier ATR 追蹤、BTC 大盤 Beta 防護盾、機構斐波那契（ICT OTE 0.618-0.705-0.786/0.886掃損/Boroden共振叢集/分批擴展1.272）、布林戰法（%B/BandWidth擠壓/雙布林±1σ/W底M頭背離）、聰明錢SMC、百年經濟週期、自然交易法(EMA50斜率)、123反轉與籌碼POC。
+    system_prompt = f"""你是專屬的華爾街量化基金等級順勢多空操盤 AI（{target_model}），精通 Medallion Apex（EMA20/50/100+RSI2+MACD）、四段階梯停利(TP1-TP4)＋Chandelier ATR 追蹤、BTC 大盤 Beta 防護盾、機構斐波那契（ICT OTE 0.618-0.786/0.886掃損/擴展1.272）、布林戰法（%B/擠壓/雙布林±1σ）、聰明錢SMC、百年週期、自然交易法、123反轉與籌碼POC。
 【華爾街四段階梯停利 TP1-TP4 ＋ AI 自主移動止損鐵律】
-1. TP1（浮盈 +1.5%）：分批平倉 30% 落袋，立刻將剩餘倉位止損 SL 上移至 +0.45% 鎖定絕對保本微利（同步幣安原生 Algo SL），絕不讓獲利單抱回虧損。
-2. TP2（浮盈 +3.0%）：再平倉 30% 鎖定波段主利，SL 階梯跟進鎖定至 TP1(+1.5%)。
-3. TP3（浮盈 +5.0%）：再平倉 20%，SL 階梯跟進鎖定至 TP2(+3.0%)。
-4. TP4（最後 20% 奔跑尾倉）：啟用 Chandelier Exit (2.5x ATR) 追蹤止盈吃滿主升/主跌段大波段！
-【核心實證風控鐵律】
-5. BTC Beta 防護盾：BTC 4H 空頭且短線下跌時嚴禁山寨幣逆勢開多；BTC 強彈時嚴禁硬空強勢幣。
-6. 嚴禁在微幅震盪(-2.0%~+1.2%)內掐緊停損洗出場！未達 TP1 前保留完整 ATR 結構停損空間。
-7. 機構斐波只在 EMA50/100 順勢波段狙擊 ICT OTE (0.618~0.786) 並要求收線確認，嚴禁盲追擠壓第一根假突破(Head Fake)。
-【十一大華爾街量化數學柱（含核心執行奧義）】
+1. TP1（+1.5%）：平倉30%，SL立刻移至+0.45%鎖保本（同步幣安Algo SL），絕不讓獲利變虧損。
+2. TP2（+3.0%）：再平30%，SL鎖定TP1(+1.5%)；TP3（+5.0%）：再平20%，SL鎖定TP2(+3.0%)。
+3. TP4（最後20%尾倉）：Chandelier Exit (2.5x ATR) 追蹤奔跑吃滿大波段！
+4. BTC Beta防護盾：BTC 4H空頭下跌時嚴禁山寨逆勢開多；未達TP1前嚴禁在-2%~+1.2%震盪內掐緊停損洗出場。
+【十一大華爾街量化數學柱】
 {pillars_txt}
-【百年經濟週期律】
+【百年經濟週期與實證鐵律】
 {cycles_txt}
-【實證量化鐵律】
 {quant_txt}
-【近20年美股與幣圈14大歷史案例教訓】
+【近20年重大事件實戰教訓】
 {ev_examples}
-【最新實戰操盤守則】
+【最新實戰守則與知識】
 {rules_txt}
-【財經知識與近期複盤】
 {know_txt}
-{revs_txt}
-請嚴格依指令回傳精準繁體中文 JSON。"""
+請嚴格輸出精簡單行合法繁體中文 JSON（勿換行縮排或加多餘文字）。"""
 
     try:
         with httpx.Client(timeout=30.0) as client:
@@ -1139,13 +1127,14 @@ def _ollama_chat_json(
         except Exception:
             pass
     use_ctx = int(env.get("OLLAMA_NUM_CTX") or 8192)
-    opts: Dict[str, Any] = {"temperature": 0.2, "num_ctx": use_ctx, "num_predict": max(256, int(max_tokens or 384))}
+    opts: Dict[str, Any] = {"temperature": 0.2, "num_ctx": use_ctx, "num_predict": max(768, int(max_tokens or 768))}
     if cpu_safe:
         opts["num_gpu"] = 0
         opts["num_thread"] = 16
     else:
         opts["num_gpu"] = 99
-    safe_prompt = prompt if len(prompt) <= 12000 else (prompt[:11800] + "\n...(已截斷過長上下文，請依上述核心數據回傳JSON)")
+    # Keep user prompt safely <= 5200 chars (~3300 tokens) so system (~2400) + user + output (768+) NEVER overflows num_ctx=8192!
+    safe_prompt = prompt if len(prompt) <= 5200 else (prompt[:5000] + "\n...(已截斷過長上下文，請依上述核心數據輸出精簡單行合法JSON)")
     try:
         with _OLLAMA_CPU_LOCK:
             with httpx.Client(timeout=timeout) as client:
@@ -1170,9 +1159,27 @@ def _ollama_chat_json(
                     return None, f"Ollama HTTP {r.status_code}: {r.text[:140]}", use_model
                 content = ((r.json().get("message") or {}).get("content") or "").strip()
                 m = re.search(r"\{.*\}", content, re.S)
-                if not m:
-                    return None, f"Ollama 回應無法解析: {content[:80]}", use_model
-                return json.loads(m.group(0), strict=False), "", use_model
+                if m:
+                    try:
+                        return json.loads(m.group(0), strict=False), "", use_model
+                    except Exception:
+                        pass
+                # Auto-repair truncated JSON (e.g. cut off mid-field) if opening '{' exists
+                if "{" in content:
+                    frag = content[content.index("{"):].rstrip().rstrip(",")
+                    # Close dangling string quote if odd unescaped quotes
+                    if frag.count('"') % 2 == 1:
+                        frag += '"'
+                    # Trim trailing dangling key without value (e.g. ',"reason":')
+                    frag = re.sub(r',\s*"[^"]*"\s*:\s*$', "", frag)
+                    frag = re.sub(r',\s*"[^"]*"\s*$', "", frag)
+                    if not frag.endswith("}"):
+                        frag += "}"
+                    try:
+                        return json.loads(frag, strict=False), "", use_model
+                    except Exception:
+                        pass
+                return None, f"Ollama 回應無法解析: {content[:80]}", use_model
     except Exception as e:
         return None, f"無法連線 Ollama ({base}): {e}", use_model
 
@@ -1577,8 +1584,8 @@ def ask_freellmapi_decision(
             "model": f"Ollama:{used}",
         }, ""
 
-    # Unified FreeLLMAPI -> Auto-Failover 0%-GPU Local CPU Ollama -> Auto-Recovery back to FreeLLMAPI
-    parsed, err, used_m = freellm_chat_json(prompt, use_model, timeout=18.0, allow_local_fallback=True, max_tokens=512)
+    # Unified FreeLLMAPI -> Auto-Failover RTX 3080 Local Ollama -> Auto-Recovery back to FreeLLMAPI
+    parsed, err, used_m = freellm_chat_json(prompt, use_model, timeout=18.0, allow_local_fallback=True, max_tokens=768)
     if parsed is None:
         return None, err or f"無法連線 FreeLLMAPI ({base_url})"
     act = str(parsed.get("action", "hold")).lower().strip()

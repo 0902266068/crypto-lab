@@ -1,4 +1,5 @@
 .venv/
+.lora_venv/
 __pycache__/
 *.pyc
 .env
@@ -9,6 +10,12 @@ data/paper_journal_pre_fix_backup.json
 data/ai_memory.json
 data/ai_memory.json.bak
 data/training_dataset.jsonl
+data/training_dataset.jsonl.*
+data/lora_sft_ready.jsonl
+data/lora_state.json
+data/lora_adapters/
+data/hf_cache/
+data/uv_cache/
 data/pionex_audit.log
 data/binance_audit.log
 data/binance_cfg.json

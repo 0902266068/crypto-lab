@@ -1866,8 +1866,31 @@
         let html = "";
         if (m.local_model) {
           const syncTs = m.local_model_synced_at ? new Date(m.local_model_synced_at * 1000).toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
-          const samples = m.training_samples ? `｜累積學習樣本 ${m.training_samples} 筆` : "";
-          html += `<div style="color:#fbbf24; font-weight:700; margin-bottom:4px;">🖥️ 本地專屬學習模型：${m.local_model}（上次燒錄 ${syncTs}${samples}）</div>`;
+          const lora = m.lora || {};
+          const verTag = lora.lora_version > 0 ? ` <span style="background:#7e22ce;color:#f3e8ff;padding:1px 6px;border-radius:4px;font-size:10px;">🧬 LoRA v${lora.lora_version} 真權重</span>` : "";
+          const samples = m.training_samples ? `｜去重潔淨樣本 ${m.training_samples} 筆` : "";
+          html += `<div style="color:#fbbf24; font-weight:700; margin-bottom:4px;">🖥️ 本地專屬學習模型：${m.local_model}${verTag}（上次燒錄 ${syncTs}${samples}）</div>`;
+          if (lora.target_samples) {
+            const cleanN = lora.clean_samples ?? m.training_samples ?? 0;
+            const nextT = lora.next_trigger_samples || lora.target_samples || 1000;
+            const pct = Math.min(100, Math.max(0, Number(lora.progress_pct || 0)));
+            const envBadge = lora.deps_ready
+              ? `<span style="color:#4ade80;">✅ ${lora.gpu_name || 'RTX 3080'} CUDA 就緒</span>`
+              : `<span style="color:#f59e0b;">⏳ 待安裝 CUDA 套件</span>`;
+            const byT = lora.by_type || {};
+            const breakdown = `平倉實戰 ${byT.closed_trade_sft || 0}｜AI決策 ${(byT.ai_gate_decision || 0) + (byT.ai_patrol_decision || 0)}｜複盤 ${byT.reflection || 0}｜知識庫 ${(byT.history_20y_case || 0) + (byT.macro_cycle_law || 0) + (byT.math_trading_pillar || 0)}`;
+            const stColor = lora.is_training ? "#38bdf8" : (lora.status === "error" ? "#f87171" : "#c084fc");
+            html += `<div style="background:rgba(15,23,42,0.75); border:1px solid rgba(168,85,247,0.35); border-radius:6px; padding:6px 8px; margin-bottom:6px;">
+              <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:11px;">
+                <span style="color:#e9d5ff; font-weight:700;">🎓 滿 1,000 筆自動 LoRA 真權重微調：${cleanN} / ${nextT} 筆（${pct.toFixed(1)}%）</span>
+                <span>${envBadge}</span>
+              </div>
+              <div style="height:6px; background:#1e293b; border-radius:99px; overflow:hidden; margin:4px 0;">
+                <div style="width:${pct}%; height:100%; background:linear-gradient(90deg,#a855f7,#38bdf8,#22c55e); transition:width .4s;"></div>
+              </div>
+              <div style="font-size:10.5px; color:${stColor};">${lora.stage_note || '累積潔淨去重樣本中'}｜<span style="color:#94a3b8;">${breakdown}</span></div>
+            </div>`;
+          }
         }
         if (latestRev && latestRev.summary) {
           const tsStr = latestRev.time ? new Date(latestRev.time * 1000).toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
@@ -1960,8 +1983,11 @@
       const syncTs = ls.local_model_synced_at
         ? new Date(ls.local_model_synced_at * 1000).toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })
         : "同步中";
+      const loraTxt = ls.lora_version > 0
+        ? `🧬 LoRA v${ls.lora_version} 真權重已啟用`
+        : `滿 ${ls.target_samples || 1000} 筆自動啟動 RTX 3080 真 LoRA 微調 (${ls.lora_progress_pct || 0}%)`;
       document.getElementById("hist-learning-bar").innerHTML =
-        `🧠 <b>學習狀態：</b>本地模型 <b>${ls.local_model}</b> 已燒錄 <b>${ls.cycles_count || 5}</b> 套百年週期 ＋ <b>${ls.pillars_count || 4}</b> 大數學奧義(123/自然/斐波/籌碼POC) ＋ <b>${ls.events_count || 0}</b> 筆 20 年事件範例 ＋ <b>${ls.rules_count || 0}</b> 條實戰守則｜累積訓練樣本 <b>${ls.training_samples || 0}</b> 筆｜上次燒錄：${syncTs}`;
+        `🧠 <b>學習狀態：</b>本地模型 <b>${ls.local_model}</b> 已燒錄 <b>${ls.cycles_count || 5}</b> 套百年週期 ＋ <b>${ls.pillars_count || 11}</b> 大華爾街數學奧義(Medallion Apex/四段TP1-TP4/123/自然/斐波/布林/SMC/POC) ＋ <b>${ls.events_count || 0}</b> 筆 20 年事件範例 ＋ <b>${ls.rules_count || 0}</b> 條實戰守則｜去重潔淨樣本 <b>${ls.training_samples || 0} / ${ls.target_samples || 1000}</b> 筆（${loraTxt}）｜上次燒錄：${syncTs}`;
       document.getElementById("hist-benchmarks").innerHTML = (kb.benchmarks_20y || []).map(b => `
         <div class="kpi" style="text-align:left; padding:8px 10px;">
           <div class="kpi-label">${b.asset}（${b.period}）</div>

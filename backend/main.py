@@ -18,10 +18,12 @@ from backend.analysis import compute_indicators, build_analysis_summary, run_bac
 from backend.paper_trader import load_state, reset_account, execute_paper_trade, update_trade_note, update_position_meta, TRADE_LOCK
 from backend import pionex_client
 from backend import binance_client
+from backend import lora_trainer
 from backend.llm_trader import (
     fetch_market_news, ask_freellmapi_decision, evaluate_news_credibility_fallback,
-    ask_ollama_gate, load_ai_memory, reflect_on_trades, reflect_and_learn_async,
+    ask_ollama_gate, load_ai_memory, save_ai_memory, reflect_on_trades, reflect_and_learn_async,
     review_open_position_ai, load_history_kb, get_ai_engine_status,
+    deduplicate_training_dataset, sync_local_ollama_trader_model,
 )
 
 _AUTO_STOP = threading.Event()
@@ -34,6 +36,20 @@ async def lifespan(_app):
     _start_auto_threads()
     if binance_client.get_status().get("configured"):
         threading.Thread(target=binance_client.test_connection_and_balances, daemon=True, name="binance-boot-sync").start()
+    def _boot_ai_sync():
+        try:
+            st = load_state()
+            deduplicate_training_dataset(trades=st.get("trades", []), backup=True)
+            mem = load_ai_memory()
+            ok, msg = sync_local_ollama_trader_model(mem)
+            if ok:
+                mem["local_model_synced_at"] = int(time.time())
+                mem["local_sync_note"] = msg
+                save_ai_memory(mem)
+            lora_trainer.maybe_trigger_auto_lora()
+        except Exception as e:
+            print(f"[ai-boot-sync] {e}")
+    threading.Thread(target=_boot_ai_sync, daemon=True, name="ai-dataset-boot-sync").start()
     yield
     _AUTO_STOP.set()
 
@@ -2473,19 +2489,52 @@ def api_ollama_models():
 
 @app.get("/api/ai/memory")
 def api_ai_memory():
-    return load_ai_memory()
+    mem = load_ai_memory()
+    lora_st = lora_trainer.get_lora_status()
+    mem["training_samples"] = lora_st.get("clean_samples", mem.get("training_samples") or 0)
+    mem["lora"] = lora_st
+    return mem
+
+
+@app.get("/api/ai/lora/status")
+def api_ai_lora_status(force_probe: bool = False):
+    return lora_trainer.get_lora_status(force_probe=force_probe)
+
+
+class LoraTrainRequest(BaseModel):
+    force: bool = False
+
+
+@app.post("/api/ai/lora/train")
+def api_ai_lora_train(req: LoraTrainRequest, request: Request):
+    _require_localhost(request)
+    return lora_trainer.start_lora_training_async(force=bool(req.force), triggered_by="manual_api")
+
+
+@app.post("/api/ai/dataset/dedup")
+def api_ai_dataset_dedup(request: Request):
+    _require_localhost(request)
+    st = load_state()
+    res = deduplicate_training_dataset(trades=st.get("trades", []), backup=True)
+    return {"dedup": res, "lora": lora_trainer.get_lora_status()}
 
 
 @app.get("/api/ai/history_kb")
 def api_ai_history_kb():
     kb = load_history_kb()
     mem = load_ai_memory()
+    lora_st = lora_trainer.get_lora_status()
     return {
         "kb": kb,
         "learning_status": {
             "local_model": mem.get("local_model") or "crypto-trader-ai:latest",
             "local_model_synced_at": mem.get("local_model_synced_at"),
-            "training_samples": mem.get("training_samples") or 0,
+            "training_samples": lora_st.get("clean_samples", mem.get("training_samples") or 0),
+            "target_samples": lora_st.get("next_trigger_samples", 1000),
+            "lora_progress_pct": lora_st.get("progress_pct", 0.0),
+            "lora_status": lora_st.get("status", "idle"),
+            "lora_version": lora_st.get("lora_version", 0),
+            "lora_deps_ready": lora_st.get("deps_ready", False),
             "rules_count": len(mem.get("rules") or []),
             "knowledge_count": len(mem.get("knowledge") or []),
             "reviews_count": len(mem.get("reviews") or []),

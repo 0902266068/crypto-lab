@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,7 @@ HISTORY_KB_FILE = Path(__file__).resolve().parent.parent / "data" / "history_20y
 LOCAL_TRADER_MODEL = "crypto-trader-ai:latest"
 BASE_OLLAMA_MODEL = "qwen3.5:9b"
 _MEMORY_LOCK = threading.Lock()
+_DATASET_LOCK = threading.Lock()
 _NEWS_CACHE: Dict[str, Tuple[float, Dict[str, List[str]]]] = {}
 NEWS_CACHE_TTL = 5.0  # seconds (near real-time news sync)
 _FXH_CACHE: Dict[str, Any] = {"ts": 0.0, "coins": {}, "fng": ""}
@@ -307,32 +309,357 @@ def freellm_chat_json(
     return None, last_err or "FreeLLMAPI 所有備援路由皆無回應", (candidates[0] if candidates else "free-router")
 
 
-def _append_training_sample(trades: List[Dict[str, Any]], rules: List[str], knowledge: List[str], summary: str) -> int:
-    """Append real trading reflection into JSONL fine-tuning dataset and return total sample count."""
-    try:
-        TRAINING_DATASET_FILE.parent.mkdir(parents=True, exist_ok=True)
-        record = {
-            "time": int(time.time()),
-            "closed_trades": [
-                {
-                    "symbol": t.get("symbol"),
-                    "side": t.get("side"),
-                    "price": t.get("price"),
-                    "pnl": t.get("pnl"),
-                    "note": str(t.get("note", ""))[:120],
-                }
-                for t in (trades or [])[:10]
-                if t.get("pnl") is not None
-            ],
-            "learned_rules": rules,
-            "learned_knowledge": knowledge,
-            "summary": summary,
+def _closed_trades_sig(trades: List[Dict[str, Any]]) -> str:
+    closed = [
+        {
+            "time": t.get("time"),
+            "symbol": t.get("symbol"),
+            "side": t.get("side"),
+            "price": t.get("price"),
+            "pnl": round(float(t.get("pnl") or 0.0), 4),
         }
-        with TRAINING_DATASET_FILE.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        return sum(1 for _ in TRAINING_DATASET_FILE.open("r", encoding="utf-8"))
+        for t in (trades or [])[:10]
+        if t.get("pnl") is not None
+    ]
+    raw = json.dumps(closed, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _headlines_sig(live_headlines: List[str] | None) -> str:
+    items = sorted(str(h).strip() for h in (live_headlines or [])[:6] if str(h).strip())
+    return hashlib.sha1("|".join(items).encode("utf-8")).hexdigest()[:16] if items else "none"
+
+
+def _load_existing_dedup_keys_unlocked() -> Tuple[set, int]:
+    keys = set()
+    total = 0
+    if not TRAINING_DATASET_FILE.exists():
+        return keys, 0
+    for line in TRAINING_DATASET_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        total += 1
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get("dedup_key"):
+            keys.add(str(obj["dedup_key"]))
+        if obj.get("history_event_key"):
+            keys.add(str(obj["history_event_key"]))
+        if obj.get("type") in (None, "reflection") and "closed_trades" in obj:
+            ct = json.dumps(obj.get("closed_trades") or [], sort_keys=True, ensure_ascii=False)
+            keys.add("refl_ct|" + hashlib.sha1(ct.encode("utf-8")).hexdigest()[:16])
+    return keys, total
+
+
+def _append_unique_training_record(record: Dict[str, Any], dedup_key: str) -> Tuple[bool, int]:
+    """Thread-safe deduplicated append to training_dataset.jsonl; auto-triggers LoRA once >= 1,000 samples."""
+    added = False
+    total = 0
+    try:
+        with _DATASET_LOCK:
+            TRAINING_DATASET_FILE.parent.mkdir(parents=True, exist_ok=True)
+            existing, total = _load_existing_dedup_keys_unlocked()
+            if dedup_key and dedup_key in existing:
+                return False, total
+            rec = dict(record)
+            if dedup_key:
+                rec["dedup_key"] = dedup_key
+            with TRAINING_DATASET_FILE.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            total += 1
+            added = True
     except Exception:
+        return False, total
+
+    if added and total >= 1000:
+        try:
+            from backend import lora_trainer
+            lora_trainer.maybe_trigger_auto_lora(total)
+        except Exception:
+            pass
+    return added, total
+
+
+def ingest_closed_trades_into_training(trades: List[Dict[str, Any]]) -> int:
+    """Idempotently export every unique real closed trade into training_dataset.jsonl as closed_trade_sft."""
+    closed = [t for t in (trades or []) if t.get("pnl") is not None]
+    if not closed:
+        _, tot = _load_existing_dedup_keys_unlocked()
+        return tot
+    total = 0
+    with _DATASET_LOCK:
+        TRAINING_DATASET_FILE.parent.mkdir(parents=True, exist_ok=True)
+        existing, total = _load_existing_dedup_keys_unlocked()
+        to_write: List[Dict[str, Any]] = []
+        for t in closed:
+            pnl_val = round(float(t.get("pnl") or 0.0), 4)
+            key = f"trade|{t.get('time')}|{t.get('symbol')}|{t.get('side')}|{t.get('price')}|{pnl_val}"
+            if key in existing:
+                continue
+            existing.add(key)
+            rec = {
+                "time": int(t.get("time") or time.time()),
+                "type": "closed_trade_sft",
+                "dedup_key": key,
+                "symbol": t.get("symbol"),
+                "market": t.get("market"),
+                "side": t.get("side"),
+                "price": t.get("price"),
+                "qty": t.get("qty"),
+                "pnl": pnl_val,
+                "note": str(t.get("note", ""))[:180],
+            }
+            try:
+                from backend.lora_trainer import record_to_chatml
+                chat = record_to_chatml(rec)
+                if chat:
+                    rec["messages"] = chat["messages"]
+            except Exception:
+                pass
+            to_write.append(rec)
+        if to_write:
+            with TRAINING_DATASET_FILE.open("a", encoding="utf-8") as f:
+                for rec in to_write:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            total += len(to_write)
+    if total >= 1000:
+        try:
+            from backend import lora_trainer
+            lora_trainer.maybe_trigger_auto_lora(total)
+        except Exception:
+            pass
+    return total
+
+
+def record_ai_gate_sample(
+    row: Dict[str, Any],
+    proposal_side: str,
+    decision: Dict[str, Any],
+) -> int:
+    """Record high-signal deduplicated real-AI entry gate verdict (1% price bucket / 2h window)."""
+    model_tag = str(decision.get("model") or "")
+    if not model_tag or "量化" in model_tag:
         return 0
+    sym = str(row.get("symbol") or "").upper()
+    price = float(row.get("price") or 0.0)
+    if not sym or price <= 0:
+        return 0
+    px_bucket = int(round(price / max(price * 0.01, 1e-9)))
+    win_2h = int(time.time() // 7200)
+    approve = bool(decision.get("approve"))
+    dedup_key = f"gate|{sym}|{proposal_side}|{int(approve)}|{px_bucket}|{win_2h}"
+    side_cn = "做空（Short）" if proposal_side == "short" else "做多（Buy）"
+    user_txt = (
+        f"【進場風控審核】標的：{sym}（{row.get('market')}）｜提案：{side_cn}｜現價：{price}\n"
+        f"日線趨勢：{row.get('trend_dir')}｜RSI14：{row.get('rsi14')}\n"
+        f"K線：{row.get('candle_text') or '無'}｜量價：{row.get('vol_text') or '無'}\n"
+        f"籌碼POC：{row.get('chip_text') or '無'}｜{row.get('tv_text') or 'TV:無'}｜{row.get('smc_text') or 'SMC:無'}\n"
+        f"反轉訊號：{row.get('bear_txt') or '無'}\n"
+        f"請嚴格評估並回傳 JSON（approve + reason）。"
+    )
+    asst_txt = json.dumps(
+        {"approve": approve, "reason": str(decision.get("reason") or "")[:60]},
+        ensure_ascii=False,
+    )
+    try:
+        from backend.lora_trainer import SFT_SYSTEM_PROMPT
+        sys_p = SFT_SYSTEM_PROMPT
+    except Exception:
+        sys_p = "你是華爾街量化基金順勢多空風控審核 AI，嚴格輸出繁體中文 JSON。"
+    rec = {
+        "time": int(time.time()),
+        "type": "ai_gate_decision",
+        "symbol": sym,
+        "side": proposal_side,
+        "approve": approve,
+        "model": model_tag,
+        "messages": [
+            {"role": "system", "content": sys_p},
+            {"role": "user", "content": user_txt},
+            {"role": "assistant", "content": asst_txt},
+        ],
+    }
+    added, total = _append_unique_training_record(rec, dedup_key)
+    if added:
+        mem = load_ai_memory()
+        mem["training_samples"] = total
+        save_ai_memory(mem)
+    return total
+
+
+def record_ai_patrol_sample(
+    row: Dict[str, Any],
+    pos: Dict[str, Any],
+    decision: Dict[str, Any],
+    pnl_pct: float,
+) -> int:
+    """Record high-signal deduplicated AI position-patrol review (only actionable or new 1% PnL band)."""
+    model_tag = str(decision.get("model") or "")
+    if not model_tag or "量化" in model_tag:
+        return 0
+    sym = str(row.get("symbol") or "").upper()
+    act = str(decision.get("action") or "hold")
+    new_sl = decision.get("new_sl")
+    new_tp = decision.get("new_tp")
+    if not sym:
+        return 0
+    pnl_band = int(round(pnl_pct))  # 1% bucket
+    win_2h = int(time.time() // 7200)
+    actionable = 1 if (act == "close" or new_sl is not None or new_tp is not None) else 0
+    dedup_key = f"patrol|{sym}|{pos.get('side','long')}|{act}|{actionable}|{pnl_band}|{win_2h}"
+    side_cn = "空單(Short)" if pos.get("side") == "short" else "多單(Long)"
+    user_txt = (
+        f"【持倉AI主動巡檢】標的：{sym}｜方向：{side_cn}｜均價：{pos.get('avg_price')}｜現價：{row.get('price')}\n"
+        f"浮動損益：{pnl_pct:+.2f}%｜最高浮盈：{float(pos.get('peak_pnl_pct') or pnl_pct):+.2f}%｜SL：{pos.get('sl_price')}｜TP：{pos.get('tp_price')}\n"
+        f"日線趨勢：{row.get('trend_dir')}｜K線：{row.get('candle_text') or '無'}｜量價：{row.get('vol_text') or '無'}｜RSI14：{row.get('rsi14')}\n"
+        f"請依四段停利(TP1-TP4)與防洗盤守則輸出 JSON（action, new_sl, new_tp, thought）。"
+    )
+    thought_clean = re.sub(r"^\[[^\]]+\]\s*", "", str(decision.get("thought") or "")).strip()[:75]
+    asst_txt = json.dumps(
+        {"action": act, "new_sl": new_sl, "new_tp": new_tp, "thought": thought_clean},
+        ensure_ascii=False,
+    )
+    try:
+        from backend.lora_trainer import SFT_SYSTEM_PROMPT
+        sys_p = SFT_SYSTEM_PROMPT
+    except Exception:
+        sys_p = "你是華爾街量化基金持倉風控巡檢 AI，嚴格輸出繁體中文 JSON。"
+    rec = {
+        "time": int(time.time()),
+        "type": "ai_patrol_decision",
+        "symbol": sym,
+        "action": act,
+        "pnl_pct": round(pnl_pct, 2),
+        "model": model_tag,
+        "messages": [
+            {"role": "system", "content": sys_p},
+            {"role": "user", "content": user_txt},
+            {"role": "assistant", "content": asst_txt},
+        ],
+    }
+    added, total = _append_unique_training_record(rec, dedup_key)
+    if added:
+        mem = load_ai_memory()
+        mem["training_samples"] = total
+        save_ai_memory(mem)
+    return total
+
+
+def deduplicate_training_dataset(trades: List[Dict[str, Any]] | None = None, backup: bool = True) -> Dict[str, Any]:
+    """One-time & on-demand dataset cleaner: removes duplicate reflection rows, ingests KB (incl. Pillar #11) & closed trades."""
+    ingest_history_kb_into_training()
+    if trades:
+        ingest_closed_trades_into_training(trades)
+
+    before_count = 0
+    after_count = 0
+    removed_dups = 0
+    with _DATASET_LOCK:
+        if not TRAINING_DATASET_FILE.exists():
+            return {"before": 0, "after": 0, "removed": 0}
+        raw_lines = [l.strip() for l in TRAINING_DATASET_FILE.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
+        before_count = len(raw_lines)
+        if backup:
+            bak_path = TRAINING_DATASET_FILE.with_name("training_dataset.jsonl.pre_dedup.bak")
+            if not bak_path.exists() and before_count > 0:
+                bak_path.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+
+        parsed: List[Dict[str, Any]] = []
+        for ln in raw_lines:
+            try:
+                obj = json.loads(ln)
+                if isinstance(obj, dict):
+                    parsed.append(obj)
+            except Exception:
+                continue
+
+        # Iterate in reverse so we keep the NEWEST unique reflection for any identical closed_trades snapshot
+        kept_rev: List[Dict[str, Any]] = []
+        seen = set()
+        for obj in reversed(parsed):
+            rtype = obj.get("type") or "reflection"
+            if obj.get("history_event_key"):
+                k = "kb|" + str(obj["history_event_key"])
+            elif obj.get("dedup_key"):
+                k = str(obj["dedup_key"])
+            elif rtype == "reflection":
+                ct = json.dumps(obj.get("closed_trades") or [], sort_keys=True, ensure_ascii=False)
+                k = "refl_ct|" + hashlib.sha1(ct.encode("utf-8")).hexdigest()[:16]
+                obj["dedup_key"] = k
+            else:
+                k = "row|" + hashlib.sha1(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+                obj["dedup_key"] = k
+            if k in seen:
+                removed_dups += 1
+                continue
+            seen.add(k)
+            kept_rev.append(obj)
+
+        kept = list(reversed(kept_rev))
+        after_count = len(kept)
+        tmp = TRAINING_DATASET_FILE.with_name(f"{TRAINING_DATASET_FILE.name}.{os.getpid()}.tmp")
+        try:
+            with tmp.open("w", encoding="utf-8") as f:
+                for obj in kept:
+                    f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            os.replace(tmp, TRAINING_DATASET_FILE)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    mem = load_ai_memory()
+    mem["training_samples"] = after_count
+    mem["dataset_last_dedup_at"] = int(time.time())
+    save_ai_memory(mem)
+    return {"before": before_count, "after": after_count, "removed": removed_dups}
+
+
+def _append_training_sample(
+    trades: List[Dict[str, Any]],
+    rules: List[str],
+    knowledge: List[str],
+    summary: str,
+    live_headlines: List[str] | None = None,
+) -> int:
+    """Append deduplicated trading reflection (with ChatML SFT messages) into training_dataset.jsonl."""
+    closed_slice = [
+        {
+            "symbol": t.get("symbol"),
+            "side": t.get("side"),
+            "price": t.get("price"),
+            "pnl": t.get("pnl"),
+            "note": str(t.get("note", ""))[:120],
+        }
+        for t in (trades or [])[:10]
+        if t.get("pnl") is not None
+    ]
+    ct_hash = hashlib.sha1(json.dumps(closed_slice, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+    news_h = _headlines_sig(live_headlines)
+    # Deduplicate by closed_trades snapshot (+ headlines hash if trades haven't changed)
+    dedup_key = f"refl|{ct_hash}|{news_h}"
+    record: Dict[str, Any] = {
+        "time": int(time.time()),
+        "type": "reflection",
+        "closed_trades": closed_slice,
+        "learned_rules": rules,
+        "learned_knowledge": knowledge,
+        "summary": summary,
+    }
+    try:
+        from backend.lora_trainer import record_to_chatml
+        chat = record_to_chatml(record)
+        if chat:
+            record["messages"] = chat["messages"]
+    except Exception:
+        pass
+    _, total = _append_unique_training_record(record, dedup_key)
+    return total
 
 
 def load_history_kb() -> Dict[str, Any]:
@@ -423,39 +750,43 @@ def sync_local_ollama_trader_model(
     base_model: str = BASE_OLLAMA_MODEL,
     target_model: str = LOCAL_TRADER_MODEL,
 ) -> Tuple[bool, str]:
-    """Compile/update the dedicated local Ollama model (crypto-trader-ai:latest) with all rules, knowledge, 20y history, macro cycles & 4 math pillars.
-    Shares base GGUF weights (zero extra disk, ~0.5s build, safe num_ctx=4096 for RTX 3080).
+    """Compile/update the dedicated local Ollama model (crypto-trader-ai:latest) with all rules, knowledge,
+    4-stage TP1-TP4 + Medallion Apex + BTC Beta Shield laws, 20y history, macro cycles & 11 Wall Street pillars.
+    Preserves LoRA-tuned neural weights whenever crypto-trader-ai:lora-v<N> is active!
     """
+    try:
+        from backend import lora_trainer
+        if lora_trainer.is_lora_training_active():
+            return False, "RTX 3080 正在執行 LoRA 權重微調，略過本次 Modelfile 同步保護顯存"
+    except Exception:
+        lora_trainer = None
+
     env = load_env()
     base_url = (env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
     use_base = (base_model or BASE_OLLAMA_MODEL).strip()
     if use_base == target_model or use_base == "crypto-trader-ai":
         use_base = BASE_OLLAMA_MODEL
+    if lora_trainer is not None and not use_base.startswith("crypto-trader-ai:lora-v"):
+        use_base = lora_trainer.get_active_lora_base_model(fallback=use_base)
 
     kb = load_history_kb()
     rules_txt = "\n".join(f"{i+1}. {r}" for i, r in enumerate((mem.get("rules") or [])[:10]))
     know_txt = "\n".join(f"- {k}" for k in (mem.get("knowledge") or [])[:8])
-    drivers_txt = "\n".join(f"- {d}" for d in (kb.get("core_drivers") or [])[:4])
-    quant_txt = "\n".join(f"- {q}" for q in (kb.get("quant_studies") or [])[:5])
-    cycles_txt = "\n".join(
-        f"- {c.get('name')} ({c.get('span')})：{c.get('ai_rule')}"
-        for c in (kb.get("macro_cycles") or [])[:5]
-    )
     pillars_txt = "\n".join(
         f"- {p.get('pillar')}"
         for p in (kb.get("math_trading_pillars") or [])[:12]
     )
-    ev_examples = "\n".join(
-        f"- [{ev.get('period')} {ev.get('title')}] {ev.get('magnitude')}｜{ev.get('trading_example')}"
-        for ev in (kb.get("events") or [])[:8]
-    )
-    system_prompt = f"""你是專屬的本地高勝率順勢多空操盤 AI（{target_model}），精通華爾街量化基金方法論（正期望值/PF/風險平價）、機構斐波那契（ICT OTE 0.618-0.705-0.786/0.886掃損/Boroden共振叢集/分批擴展1.272）、布林戰法（%B/BandWidth擠壓/雙布林±1σ/W底M頭背離）、聰明錢SMC、百年經濟週期、自然交易法(EMA50斜率)、123反轉與籌碼POC。
-【核心實證鐵律】
-1. 嚴禁在微幅震盪(-2%~+1.2%)內掐緊停損洗出場！未達+1.2%浮盈前須保留完整ATR結構停損空間。
-2. 浮盈達+1.2%後立刻鎖定+0.45%保本微利並啟動自主移動停利，絕不把獲利單抱回虧損。
-3. 機構斐波只在 MA25/EMA50 順勢波段狙擊 ICT OTE (0.618~0.786) 並允許 0.886 掃損收回確認，嚴禁逆勢抄底；TP1 分批鎖利、TP2 看 1.272/1.618 擴展。
-4. 布林戰法絕不盲追擠壓第一根假突破(Head Fake)；站上 POC 優先做多、跌破 POC 優先做空，避開流動性掃損反手與 1H 高雜訊磨損。
-【十大機構量化柱】
+    system_prompt = f"""你是專屬的華爾街量化基金等級順勢多空操盤 AI（{target_model}），精通 Medallion Apex（EMA20/50/100+RSI2+MACD）、四段階梯停利(TP1-TP4)＋Chandelier ATR 追蹤、BTC 大盤 Beta 防護盾、機構斐波那契（ICT OTE 0.618-0.705-0.786/0.886掃損/Boroden共振叢集/分批擴展1.272）、布林戰法（%B/BandWidth擠壓/雙布林±1σ/W底M頭背離）、聰明錢SMC、百年經濟週期、自然交易法(EMA50斜率)、123反轉與籌碼POC。
+【華爾街四段階梯停利 TP1-TP4 ＋ AI 自主移動止損鐵律】
+1. TP1（浮盈 +1.5%）：分批平倉 30% 落袋，立刻將剩餘倉位止損 SL 上移至 +0.45% 鎖定絕對保本微利（同步幣安原生 Algo SL），絕不讓獲利單抱回虧損。
+2. TP2（浮盈 +3.0%）：再平倉 30% 鎖定波段主利，SL 階梯跟進鎖定至 TP1(+1.5%)。
+3. TP3（浮盈 +5.0%）：再平倉 20%，SL 階梯跟進鎖定至 TP2(+3.0%)。
+4. TP4（最後 20% 奔跑尾倉）：啟用 Chandelier Exit (2.5x ATR) 追蹤止盈吃滿主升/主跌段大波段！
+【核心實證風控鐵律】
+5. BTC Beta 防護盾：BTC 4H 空頭且短線下跌時嚴禁山寨幣逆勢開多；BTC 強彈時嚴禁硬空強勢幣。
+6. 嚴禁在微幅震盪(-2.0%~+1.2%)內掐緊停損洗出場！未達 TP1 前保留完整 ATR 結構停損空間。
+7. 機構斐波只在 EMA50/100 順勢波段狙擊 ICT OTE (0.618~0.786) 並要求收線確認，嚴禁盲追擠壓第一根假突破(Head Fake)。
+【十一大華爾街量化數學柱】
 {pillars_txt}
 【最新實戰守則】
 {rules_txt}
@@ -491,6 +822,21 @@ def reflect_on_trades(
     """Use LOCAL Ollama first (safe num_ctx=4096, think=False) to reflect & re-compile crypto-trader-ai:latest; falls back to FreeLLMAPI on cloud."""
     closed = [t for t in (trades or []) if t.get("pnl") is not None][:20]
     mem = load_ai_memory()
+    # Always harvest any newly closed individual trades as clean SFT examples
+    ingested_total = ingest_closed_trades_into_training(trades or [])
+    if ingested_total:
+        mem["training_samples"] = ingested_total
+    closed_sig = _closed_trades_sig(trades or [])
+    news_sig = _headlines_sig(live_headlines)
+    last_upd = int(mem.get("updated_at") or 0)
+    # Zero-spam guard: if neither closed trades nor headlines changed within 30 min, skip duplicate reflection!
+    if (
+        closed_sig == mem.get("last_reflect_closed_sig")
+        and (news_sig == mem.get("last_reflect_news_sig") or (time.time() - last_upd) < 1800)
+        and mem.get("rules")
+    ):
+        save_ai_memory(mem)
+        return mem
     if not closed and not live_headlines:
         ok, msg = sync_local_ollama_trader_model(mem)
         if ok:
@@ -568,7 +914,15 @@ def reflect_on_trades(
                 "summary": rev_summary,
             })
             mem["reviews"] = reviews[:20]
-            samples = _append_training_sample(trades, mem.get("rules") or [], mem.get("knowledge") or [], rev_summary)
+            mem["last_reflect_closed_sig"] = closed_sig
+            mem["last_reflect_news_sig"] = news_sig
+            samples = _append_training_sample(
+                trades,
+                mem.get("rules") or [],
+                mem.get("knowledge") or [],
+                rev_summary,
+                live_headlines=live_headlines,
+            )
             if samples:
                 mem["training_samples"] = samples
             ok, sync_msg = sync_local_ollama_trader_model(mem)
@@ -577,7 +931,13 @@ def reflect_on_trades(
                 mem["local_model_synced_at"] = int(time.time())
                 mem["local_sync_note"] = sync_msg
             save_ai_memory(mem)
-            print(f"[ai-reflect] Learned & saved via {used}: {rev_summary} (samples={mem.get('training_samples')})")
+            print(f"[ai-reflect] Learned & saved via {used}: {rev_summary} (clean_samples={mem.get('training_samples')})")
+            if int(mem.get("training_samples") or 0) >= 1000:
+                try:
+                    from backend import lora_trainer
+                    lora_trainer.maybe_trigger_auto_lora(int(mem["training_samples"]))
+                except Exception:
+                    pass
     return mem
 
 
@@ -749,6 +1109,13 @@ def _ollama_chat_json(
     env = load_env()
     base = (env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
     use_model = (model or env.get("OLLAMA_MODEL", "") or LOCAL_TRADER_MODEL).strip()
+    if not cpu_safe:
+        try:
+            from backend import lora_trainer
+            if lora_trainer.is_lora_training_active():
+                return None, "RTX 3080 正在執行 LoRA 權重微調，保護顯存中", use_model
+        except Exception:
+            pass
     opts: Dict[str, Any] = {"temperature": 0.2, "num_ctx": 8192, "num_predict": max(256, int(max_tokens or 384))}
     if cpu_safe:
         opts["num_gpu"] = 0
@@ -943,7 +1310,12 @@ RSI：{row.get('rsi14')}
     ap = d.get("approve")
     if isinstance(ap, str):
         ap = ap.strip().lower() in ("true", "yes", "是", "核准")
-    return {"approve": bool(ap), "reason": str(d.get("reason", ""))[:60], "model": tag}, ""
+    result = {"approve": bool(ap), "reason": str(d.get("reason", ""))[:60], "model": tag}
+    try:
+        record_ai_gate_sample(row, proposal_side, result)
+    except Exception:
+        pass
+    return result, ""
 
 
 def _unused_old_gate(row: Dict[str, Any], model: str = "", trades: List[Dict[str, Any]] | None = None):
@@ -1296,10 +1668,15 @@ def review_open_position_ai(
             return round(float(v), 10) if v is not None and float(v) > 0 else None
         except (TypeError, ValueError):
             return None
-    return {
+    result = {
         "action": act,
         "new_sl": _opt_float(d.get("new_sl")),
         "new_tp": _opt_float(d.get("new_tp")),
         "thought": f"[{used_tag}] " + str(d.get("thought", "持續觀察中"))[:75],
         "model": used_tag,
-    }, ""
+    }
+    try:
+        record_ai_patrol_sample(row, pos, result, pnl_pct)
+    except Exception:
+        pass
+    return result, ""

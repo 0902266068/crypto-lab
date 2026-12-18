@@ -772,10 +772,25 @@ def sync_local_ollama_trader_model(
     kb = load_history_kb()
     rules_txt = "\n".join(f"{i+1}. {r}" for i, r in enumerate((mem.get("rules") or [])[:10]))
     know_txt = "\n".join(f"- {k}" for k in (mem.get("knowledge") or [])[:8])
+    revs_txt = "\n".join(
+        f"- {rv.get('summary','')}"
+        for rv in (mem.get("reviews") or [])[:3]
+        if rv.get("summary")
+    )
+    quant_txt = "\n".join(f"- {str(q)[:95]}" for q in (kb.get("quant_studies") or [])[:5])
+    cycles_txt = "\n".join(
+        f"- {c.get('name')}({c.get('span')})：{str(c.get('ai_rule') or '')[:85]}"
+        for c in (kb.get("macro_cycles") or [])[:5]
+    )
     pillars_txt = "\n".join(
-        f"- {p.get('pillar')}"
+        f"- {p.get('pillar')}：{str(p.get('execution_essence') or '')[:95]}"
         for p in (kb.get("math_trading_pillars") or [])[:12]
     )
+    ev_examples = "\n".join(
+        f"- [{ev.get('period')} {ev.get('title')}] {ev.get('magnitude')}｜{str(ev.get('trading_example') or '')[:65]}"
+        for ev in (kb.get("events") or [])[:14]
+    )
+    use_ctx = int(env.get("OLLAMA_NUM_CTX") or 8192)
     system_prompt = f"""你是專屬的華爾街量化基金等級順勢多空操盤 AI（{target_model}），精通 Medallion Apex（EMA20/50/100+RSI2+MACD）、四段階梯停利(TP1-TP4)＋Chandelier ATR 追蹤、BTC 大盤 Beta 防護盾、機構斐波那契（ICT OTE 0.618-0.705-0.786/0.886掃損/Boroden共振叢集/分批擴展1.272）、布林戰法（%B/BandWidth擠壓/雙布林±1σ/W底M頭背離）、聰明錢SMC、百年經濟週期、自然交易法(EMA50斜率)、123反轉與籌碼POC。
 【華爾街四段階梯停利 TP1-TP4 ＋ AI 自主移動止損鐵律】
 1. TP1（浮盈 +1.5%）：分批平倉 30% 落袋，立刻將剩餘倉位止損 SL 上移至 +0.45% 鎖定絕對保本微利（同步幣安原生 Algo SL），絕不讓獲利單抱回虧損。
@@ -786,12 +801,19 @@ def sync_local_ollama_trader_model(
 5. BTC Beta 防護盾：BTC 4H 空頭且短線下跌時嚴禁山寨幣逆勢開多；BTC 強彈時嚴禁硬空強勢幣。
 6. 嚴禁在微幅震盪(-2.0%~+1.2%)內掐緊停損洗出場！未達 TP1 前保留完整 ATR 結構停損空間。
 7. 機構斐波只在 EMA50/100 順勢波段狙擊 ICT OTE (0.618~0.786) 並要求收線確認，嚴禁盲追擠壓第一根假突破(Head Fake)。
-【十一大華爾街量化數學柱】
+【十一大華爾街量化數學柱（含核心執行奧義）】
 {pillars_txt}
-【最新實戰守則】
+【百年經濟週期律】
+{cycles_txt}
+【實證量化鐵律】
+{quant_txt}
+【近20年美股與幣圈14大歷史案例教訓】
+{ev_examples}
+【最新實戰操盤守則】
 {rules_txt}
-【財經知識精華】
+【財經知識與近期複盤】
 {know_txt}
+{revs_txt}
 請嚴格依指令回傳精準繁體中文 JSON。"""
 
     try:
@@ -802,12 +824,12 @@ def sync_local_ollama_trader_model(
                     "model": target_model,
                     "from": use_base,
                     "system": system_prompt,
-                    "parameters": {"num_ctx": 8192, "temperature": 0.2},
+                    "parameters": {"num_ctx": use_ctx, "temperature": 0.2},
                     "stream": False,
                 },
             )
             if r.status_code < 400:
-                return True, f"已同步燒錄本地模型 {target_model} (基底 {use_base})"
+                return True, f"已同步燒錄本地模型 {target_model} (基底 {use_base}｜系統腦容量 {len(system_prompt)} 字 / ctx={use_ctx})"
             return False, f"Ollama /api/create HTTP {r.status_code}: {r.text[:100]}"
     except Exception as e:
         return False, f"Ollama 離線，略過本地模型同步: {str(e)[:60]}"
@@ -1116,7 +1138,8 @@ def _ollama_chat_json(
                 return None, "RTX 3080 正在執行 LoRA 權重微調，保護顯存中", use_model
         except Exception:
             pass
-    opts: Dict[str, Any] = {"temperature": 0.2, "num_ctx": 8192, "num_predict": max(256, int(max_tokens or 384))}
+    use_ctx = int(env.get("OLLAMA_NUM_CTX") or 8192)
+    opts: Dict[str, Any] = {"temperature": 0.2, "num_ctx": use_ctx, "num_predict": max(256, int(max_tokens or 384))}
     if cpu_safe:
         opts["num_gpu"] = 0
         opts["num_thread"] = 16

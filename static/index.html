@@ -1874,9 +1874,14 @@
             const cleanN = lora.clean_samples ?? m.training_samples ?? 0;
             const nextT = lora.next_trigger_samples || lora.target_samples || 1000;
             const pct = Math.min(100, Math.max(0, Number(lora.progress_pct || 0)));
+            const isProbing = Boolean(lora.env && lora.env.probing);
+            const torchVer = (lora.env && lora.env.versions && lora.env.versions.torch) ? ` (${lora.env.versions.torch})` : "";
             const envBadge = lora.deps_ready
-              ? `<span style="color:#4ade80;">✅ ${lora.gpu_name || 'RTX 3080'} CUDA 就緒</span>`
-              : `<span style="color:#f59e0b;">⏳ 待安裝 CUDA 套件</span>`;
+              ? `<span style="color:#4ade80;">✅ ${lora.gpu_name || 'RTX 3080'} CUDA 就緒${torchVer}</span>`
+              : (isProbing
+                  ? `<span style="color:#38bdf8;">🔄 偵測 RTX 3080 CUDA 中...</span>`
+                  : `<span style="color:#f59e0b;">⏳ 待安裝 CUDA 套件</span>`);
+            if (isProbing) setTimeout(loadAIMemory, 3500);
             const byT = lora.by_type || {};
             const breakdown = `平倉實戰 ${byT.closed_trade_sft || 0}｜AI決策 ${(byT.ai_gate_decision || 0) + (byT.ai_patrol_decision || 0)}｜複盤 ${byT.reflection || 0}｜知識庫 ${(byT.history_20y_case || 0) + (byT.macro_cycle_law || 0) + (byT.math_trading_pillar || 0)}`;
             const stColor = lora.is_training ? "#38bdf8" : (lora.status === "error" ? "#f87171" : "#c084fc");

@@ -263,6 +263,10 @@ def _run_env_probe_sync() -> Dict[str, Any]:
         _ENV_PROBE_CACHE["ts"] = time.time()
         _ENV_PROBE_CACHE["data"] = dict(res)
         _ENV_PROBE_CACHE["probing"] = False
+    try:
+        _update_state(last_env_snapshot=res)
+    except Exception:
+        pass
     return res
 
 
@@ -283,7 +287,14 @@ def probe_lora_environment(force: bool = False, blocking: bool = False) -> Dict[
                 threading.Thread(target=_run_env_probe_sync, daemon=True, name="lora-env-probe").start()
             if cached is not None:
                 return dict(cached)
-            # Instant placeholder until background probe finishes (~2s on cold boot)
+            # Fall back to last persisted verified snapshot so restarts never flash false "missing deps"
+            try:
+                saved_env = load_lora_state().get("last_env_snapshot")
+                if isinstance(saved_env, dict) and saved_env.get("gpu_name"):
+                    return dict(saved_env)
+            except Exception:
+                pass
+            # Instant placeholder until background probe finishes (~2s on first-ever boot)
             return {
                 "python_exe": str(_select_lora_python()),
                 "using_isolated_venv": _select_lora_python() == LORA_VENV_PYTHON,

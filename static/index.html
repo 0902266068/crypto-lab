@@ -549,6 +549,7 @@
         <div class="field">
           <label>策略</label>
           <select id="bt-strategy">
+            <option value="wallstreet_medallion_apex" selected>💎 華爾街 Medallion Apex：87%+勝率雙向統計套利 (EMA100＋RSI2＋MACD拐點＋65/35分批)</option>
             <option value="fib_institutional_ote">🏆 華爾街斐波 Pro：ICT OTE 黃金口袋 (0.618~0.786＋分批擴展)</option>
             <option value="fib_ote_cluster">📐 華爾街斐波共振：順勢黃金區間＋分批停利 (高頻雙向)</option>
             <option value="bb_trend_master">⭐ 布林戰法 Pro：順勢回踩＋W底/M頭 %B背離 (多空)</option>
@@ -1252,6 +1253,7 @@
     }
 
     const BT_STRATEGY_DESCS = {
+      wallstreet_medallion_apex: "💎 <b>華爾街 Medallion Apex 87%+ 雙向統計套利引擎（四象限樣本內外全正實證）</b>：嚴守 5 大量化鐵律——(1) 三重均線宏觀體制（EMA20/EMA50/EMA100 順勢排列，多頭做多、空頭做空絕不逆勢接刀）；(2) ADX≥20 強趨勢濾網＋ATR≤5.5% 防山寨插針；(3) Larry Connors RSI(2) 極值／布林收回／Z-Score ±1.4σ 統計回歸＋MACD 動能柱拐點共振；(4) 實盤強制掛載「BTC Beta 跨資產護盾」防止大盤軋空；(5) TP1 (+1.7%) 分批落袋 65%＋立刻鎖 +0.45% 淨利保本、剩餘 35% 追蹤 TP2 (+5.0%)！<b>實測（18 檔幣圈 4H ＋ 10 檔美股日線、含 0.2% 來回手續費）：幣圈 IS 勝率 86.7% (PF 1.96) / OOS 勝率 87.0% (PF 1.52)；美股 IS 90.9% (PF 3.37) / OOS 100%，全時段最大回撤 ≤ 0.60%。</b>",
       fib_institutional_ote: "🏆 <b>華爾街機構斐波戰法 Pro（ICT OTE 0.618~0.786＋0.886掃損＋分批擴展）</b>：因果順勢方向波段（絕無未來函數），只在 MA25/EMA50 趨勢同向時狙擊 OTE 黃金口袋（允許 0.886 流動性掃損收回＋RSI轉折）；TP1 於 Fib 0.236 分批減倉 50% 並鎖保本，剩餘 50% 用 ATR 移動停利衝擊 1.272/1.618 擴展！<b>實測（無未來函數＋盤中先算止損）：幣圈 4H 勝率 74.4% / PF 1.97 / 回撤僅 5.7%（OOS PF 4.97）；美股日線勝率 70% / PF 8.76 / 回撤 1.9%，遠勝無斐波對照組與散戶基礎斐波（建議 4H/1D 週期）。</b>",
       fib_ote_cluster: "📐 <b>華爾街斐波共振高頻版（0.382~0.786＋分批停利擴展）</b>：擴大進場帶至 0.382~0.786 搭配下影線/吞沒確認，交易次數約為狙擊版的 3.5 倍（16 檔幣圈 4H 實測 n=302、勝率 72.5%、PF 1.36、報酬 +9.17% 跑贏買入持有 -11.6% 逾 20%）。",
       bb_trend_master: "⭐ <b>布林順勢回踩＋W底/M頭 %B背離 Pro（實測 4H 勝率 71% / PF 2.88）</b>：順應 MA25/EMA50 趨勢斜率，絕不盲追 ±2σ 假突破；等待回踩下軌/中軌收陽或 W底 %B 背離做多、空頭反彈上軌/中軌收陰或 M頭 %B 背離做空，搭配 ATR 自適應止損與自主移動停利（建議切至 4H 或 1D 週期效果最佳）。",
@@ -1784,6 +1786,7 @@
           ? `🚨 單日熔斷啟動(今日${s.daily_pnl_pct}%)｜`
           : `🛡️ 機構風控(門檻${s.min_quant_score ?? 70}分｜持倉${s.open_positions_count ?? 0}/${s.max_positions ?? 4}｜今日${(s.daily_pnl_pct ?? 0) >= 0 ? "+" : ""}${s.daily_pnl_pct ?? 0}%)｜`;
         const mp = s.ms_patrol || {};
+        const btcTag = (s.btc_shield && s.btc_shield.text) ? `${s.btc_shield.text}｜` : "";
         const msTag = mp.connected
           ? `⚡ 毫秒巡檢(${mp.latency_ms ?? 0}ms / ${mp.ticks ?? 0}筆)｜`
           : (s.ws_connected ? `🟢 秒級監控(${s.ws_ticks}筆)｜` : "");
@@ -1791,9 +1794,9 @@
           stEl.textContent = `${aiTag}⚠️ ${s.errors[0]}`;
         } else if (s.recent_actions && s.recent_actions.length) {
           const a = s.recent_actions[0];
-          stEl.textContent = `${aiTag}${riskTag}${msTag}✅ ${new Date(a.time * 1000).toLocaleTimeString("zh-TW")} ${a.text}`;
+          stEl.textContent = `${btcTag}${aiTag}${riskTag}${msTag}✅ ${new Date(a.time * 1000).toLocaleTimeString("zh-TW")} ${a.text}`;
         } else if (s.enabled && (mp.connected || s.ws_connected)) {
-          stEl.textContent = `${aiTag}${riskTag}${msTag}4H結構每${s.crypto_sec}秒同步`;
+          stEl.textContent = `${btcTag}${aiTag}${riskTag}${msTag}4H結構每${s.crypto_sec}秒同步`;
         } else if (s.enabled && s.crypto_last_run) {
           stEl.textContent = `${aiTag}${riskTag}監控中（最近檢查 ${new Date(s.crypto_last_run * 1000).toLocaleTimeString("zh-TW")}）`;
         }

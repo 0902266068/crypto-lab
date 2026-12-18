@@ -688,6 +688,7 @@ def mirror_trade_to_binance(
     sl_price: Optional[float] = None,
     quant_score: Optional[int] = None,
     atr_pct: Optional[float] = None,
+    partial_ratio: float = 1.0,
 ) -> Tuple[bool, str]:
     """Guarded live execution mirror on Binance USDT-M Perpetual Futures."""
     with _CFG_LOCK:
@@ -711,6 +712,11 @@ def mirror_trade_to_binance(
         return False, f"幣安合約未上架 {sym}，已略過"
 
     if action in ("buy", "short"):
+        # Wall Street Real-Money Quality Filter: only institutional S+/SS-grade (>=85) & non-erratic (ATR<=5.5%)
+        if quant_score is not None and int(quant_score) < 85:
+            return False, f"幣安實盤品質濾網：量化分數 {quant_score} < 85（僅實盤執行華爾街頂級訊號）"
+        if atr_pct is not None and float(atr_pct) > 5.5:
+            return False, f"幣安實盤波動保護：{sym} 4H ATR {float(atr_pct):.1f}% > 5.5%，跳過高波山寨幣"
         open_pos, pos_err = get_open_futures_positions()
         if pos_err:
             return False, f"查詢幣安持倉失敗，安全略過開倉: {pos_err}"
@@ -774,7 +780,15 @@ def mirror_trade_to_binance(
         if not target:
             _ACTIVE_SL_ORDERS.pop(sym, None)
             return False, f"幣安無 {sym} 持倉"
-        qty_str = _round_step(target["size"], meta["step_size"])
+        ratio = max(0.1, min(1.0, float(partial_ratio or 1.0)))
+        raw_close_qty = target["size"] * ratio
+        qty_str = _round_step(raw_close_qty, meta["step_size"])
+        # If partial close quantity rounds below min_qty or leaves tiny dust below min_qty, close full position cleanly
+        if ratio < 1.0 and (float(qty_str) < meta["min_qty"] or (target["size"] - float(qty_str)) < meta["min_qty"]):
+            ratio = 1.0
+            qty_str = _round_step(target["size"], meta["step_size"])
+        if float(qty_str) <= 0:
+            return False, f"幣安 {sym} 平倉數量為 0"
         close_side = "SELL" if target["side"] == "LONG" else "BUY"
         res, err = _request(
             "POST",
@@ -788,12 +802,13 @@ def mirror_trade_to_binance(
             },
             auth=True,
         )
-        _audit("LIVE_CLOSE", {"symbol": sym, "side": close_side, "qty": qty_str, "ok": not err, "err": err})
+        _audit("LIVE_CLOSE" if ratio >= 0.99 else "LIVE_PARTIAL_TP1", {"symbol": sym, "side": close_side, "qty": qty_str, "ratio": round(ratio, 2), "ok": not err, "err": err})
         if err:
             return False, f"幣安平倉失敗: {err}"
-        # Cancel leftover native SL orders cleanly
-        _ACTIVE_SL_ORDERS.pop(sym, None)
-        _request("DELETE", "/fapi/v1/allOpenOrders", params={"symbol": sym}, auth=True)
-        return True, f"幣安實盤已平倉 {sym} x {qty_str}"
+        if ratio >= 0.99:
+            _ACTIVE_SL_ORDERS.pop(sym, None)
+            _request("DELETE", "/fapi/v1/allOpenOrders", params={"symbol": sym}, auth=True)
+            return True, f"幣安實盤已平倉 {sym} x {qty_str}"
+        return True, f"💎 幣安實盤已分批停利 {int(ratio*100)}% {sym} x {qty_str}（剩餘倉位自動移動保本）"
 
     return False, f"不支援的動作: {action}"

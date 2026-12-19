@@ -214,7 +214,19 @@ def _fetch_binance_ohlcv(symbol: str, interval: str, limit: int = 300) -> pd.Dat
     b_iv = iv_map.get(interval, "1h")
     fetch_limit = min(limit * 3, 1000) if interval == "45m" else min(limit, 1000)
     params = {"symbol": symbol, "interval": b_iv, "limit": fetch_limit}
-    rows = _binance_get("/api/v3/klines", params=params, timeout=10.0)
+    rows = None
+    # Prefer Binance USDT-M Perpetual Futures klines (exact execution prices + supports Futures-only pairs like HYPE/1000PEPE/XAU!)
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            rf = client.get("https://fapi.binance.com/fapi/v1/klines", params=params)
+            if rf.status_code == 200:
+                cand = rf.json()
+                if isinstance(cand, list) and cand:
+                    rows = cand
+    except Exception:
+        pass
+    if not rows:
+        rows = _binance_get("/api/v3/klines", params=params, timeout=10.0)
     if not rows:
         raise ValueError(f"找不到加密貨幣數據: {symbol}")
     df = pd.DataFrame(

@@ -582,29 +582,31 @@ def api_ai_step(req: AIStepRequest):
 
 
 def _build_scan_watchlist():
-    """Dynamically load Top 80 liquid non-stablecoin Binance USDT pairs (mainstream + altcoins) + Top 25 US stocks/ETFs."""
+    """Dynamically load Top 90 liquid Binance USDT-M Perpetual Futures (>=$30M 24H volume) + Top 25 US stocks/ETFs.
+    Uses /fapi/v1/ticker/24hr so ZERO scanner slots are wasted on illiquid spot-only tokens!
+    """
     import httpx
     crypto_list = []
+    bad_tokens = (
+        "UPUSDT", "DOWNUSDT", "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "BUSDUSDT",
+        "USDPUSDT", "EURUSDT", "BFUSDUSDT", "USDEUSDT", "USD1USDT", "XUSDUSDT",
+        "AEURUSDT", "EURIUSDT", "DAI", "RLUSD", "UUSDT", "PAXGUSDT", "WBTCUSDT",
+        "BETHUSDT", "WBETHUSDT", "STETHUSDT", "USDSUSDT", "PYUSDUSDT", "GUSDUSDT",
+        "NVDABUSDT", "SOXLBUSDT", "EWYBUSDT", "MSTRBUSDT", "AAPLBUSDT", "TSLABUSDT",
+        "MSFTBUSDT", "AMZNBUSDT", "GOOGLBUSDT", "METABUSDT", "COINBUSDT", "AMDBUSDT",
+        "QQQBUSDT", "SPYBUSDT", "PLTRBUSDT",
+    )
+    # 1) Prefer Binance USDT-M Perpetual Futures leaderboard (only active TRADING perpetuals with >=$30M 24H vol)
     try:
-        r = httpx.get("https://data-api.binance.vision/api/v3/ticker/24hr", timeout=6.0)
-        if r.status_code != 200:
-            r = httpx.get("https://api.binance.com/api/v3/ticker/24hr", timeout=6.0)
-        if r.status_code == 200:
-            bad_tokens = (
-                "UPUSDT", "DOWNUSDT", "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "BUSDUSDT",
-                "USDPUSDT", "EURUSDT", "BFUSDUSDT", "USDEUSDT", "USD1USDT", "XUSDUSDT",
-                "AEURUSDT", "EURIUSDT", "DAI", "RLUSD", "UUSDT", "PAXGUSDT", "WBTCUSDT",
-                "BETHUSDT", "WBETHUSDT", "STETHUSDT", "USDSUSDT", "PYUSDUSDT", "GUSDUSDT",
-                "NVDABUSDT", "SOXLBUSDT", "EWYBUSDT", "MSTRBUSDT", "AAPLBUSDT", "TSLABUSDT",
-                "MSFTBUSDT", "AMZNBUSDT", "GOOGLBUSDT", "METABUSDT", "COINBUSDT", "AMDBUSDT",
-                "QQQBUSDT", "SPYBUSDT", "PLTRBUSDT",
-            )
+        active_perps = set(binance_client.get_futures_symbols().keys())
+        r = httpx.get("https://fapi.binance.com/fapi/v1/ticker/24hr", timeout=8.0)
+        if r.status_code == 200 and isinstance(r.json(), list):
             usdt_pairs = []
             for x in r.json():
-                sym = str(x.get("symbol", ""))
-                if not sym.endswith("USDT"):
+                sym = str(x.get("symbol", "")).upper()
+                if not sym.endswith("USDT") or any(bad in sym for bad in bad_tokens):
                     continue
-                if sym in ("UUSDT",) or any(bad in sym for bad in bad_tokens):
+                if active_perps and sym not in active_perps:
                     continue
                 try:
                     hi = float(x.get("highPrice") or 0)
@@ -612,16 +614,34 @@ def _build_scan_watchlist():
                     qv = float(x.get("quoteVolume") or 0)
                 except (TypeError, ValueError):
                     continue
-                # Real-money safety: reject stablecoins (<1.5% range) & illiquid rug-risk micro-caps (<$1M 24h vol)
-                if lo <= 0 or (hi - lo) / lo < 0.015 or qv < 1_000_000:
+                if lo <= 0 or (hi - lo) / lo < 0.012 or qv < binance_client.MIN_FUTURES_24H_VOL_USDT:
                     continue
                 usdt_pairs.append(x)
             usdt_pairs.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)
-            for item in usdt_pairs[:80]:
+            for item in usdt_pairs[:90]:
                 sym = item["symbol"]
                 crypto_list.append(("crypto", sym, sym.replace("USDT", "")))
     except Exception:
         pass
+    # 2) Fallback to Spot leaderboard if Futures API unreachable
+    if not crypto_list:
+        try:
+            r = httpx.get("https://data-api.binance.vision/api/v3/ticker/24hr", timeout=6.0)
+            if r.status_code != 200:
+                r = httpx.get("https://api.binance.com/api/v3/ticker/24hr", timeout=6.0)
+            if r.status_code == 200:
+                usdt_pairs = [
+                    x for x in r.json()
+                    if str(x.get("symbol", "")).endswith("USDT")
+                    and not any(bad in str(x.get("symbol", "")) for bad in bad_tokens)
+                    and float(x.get("quoteVolume") or 0) >= 10_000_000
+                ]
+                usdt_pairs.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)
+                for item in usdt_pairs[:80]:
+                    sym = item["symbol"]
+                    crypto_list.append(("crypto", sym, sym.replace("USDT", "")))
+        except Exception:
+            pass
     if not crypto_list:
         crypto_list = [
             ("crypto", f"{c}USDT", c) for c in [
@@ -688,7 +708,8 @@ def _scan_one(item):
     market, symbol, label = item
     iv = "4h" if market == "crypto" else "1d"
     try:
-        df, norm_sym = fetch_ohlcv(market, symbol, iv, 140)
+        # Fetch 260 bars so EMA200 in Medallion RS-Connors Apex is 100% converged (matching walk-forward backtest!)
+        df, norm_sym = fetch_ohlcv(market, symbol, iv, 260)
         ind_df = compute_indicators(df)
         s = build_analysis_summary(ind_df)
         # Larger-timeframe trend: daily (crypto needs its own daily fetch)
@@ -1206,10 +1227,12 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
         elif side == "buy" and float(rsi_val) > 72.0:
             veto = veto or f"4H RSI過熱({float(rsi_val):.1f} > 72 已超買)，嚴禁追高防回吐套牢"
 
-    # TradingView Pro Suite Confluence & Real-Money ATR Volatility Guard
+    # TradingView Pro Suite Confluence & Market-Adaptive ATR Volatility Guard
+    # 4H Crypto: cap at 4.2% (matches backtested Model B); 1D US/TW Stocks: cap at 8.0% (daily bars are 6x wider than 4H!)
     atr_pct = r.get("tv_atr_pct")
-    if atr_pct is not None and atr_pct > 4.2:
-        veto = veto or f"4H ATR波動率過高({atr_pct}% > 4.2%)，防山寨幣劇烈插針掃損"
+    max_atr_cap = 4.2 if r.get("market") == "crypto" else 8.0
+    if atr_pct is not None and atr_pct > max_atr_cap:
+        veto = veto or f"{'4H' if r.get('market')=='crypto' else '日線'} ATR波動率過高({atr_pct}% > {max_atr_cap}%)，防劇烈插針掃損"
     tv_hits = 0
     if (side == "buy" and r.get("tv_st_dir") == 1) or (side == "short" and r.get("tv_st_dir") == -1):
         tv_hits += 1
@@ -2342,7 +2365,7 @@ def _crypto_ws_loop():
     import asyncio, json, websockets
 
     crypto_syms = [w[1].lower() for w in SCAN_WATCHLIST if w[0] == "crypto"]
-    url = "wss://stream.binance.com:9443/stream?streams=" + "/".join(f"{s}@miniTicker" for s in crypto_syms)
+    url = "wss://fstream.binance.com/stream?streams=" + "/".join(f"{s}@miniTicker" for s in crypto_syms)
 
     async def _run():
         while not _AUTO_STOP.is_set():

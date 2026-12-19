@@ -731,6 +731,11 @@
       <div id="px-info" style="font-size:12px; color:var(--muted); background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:8px 10px; line-height:1.6;">
         資安防護：金鑰僅存本機 <code>D:\crypto-lab\.env</code>（永不上傳 GitHub）、API 僅限 <code>127.0.0.1</code> 本機呼叫、預設唯讀不下單；請於幣安 API 管理<b>只開「讀取＋啟用合約」，嚴禁開啟提現權限</b>，並建議綁定本機固定 IP。
       </div>
+      <div id="line-notify-bar" style="margin-top:8px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; font-size:12px; background:rgba(6,199,85,0.08); border:1px solid rgba(6,199,85,0.35); border-radius:8px; padding:7px 10px;">
+        <span id="line-status-txt" style="color:#86efac;">💬 LINE 即時推播狀態讀取中...</span>
+        <button class="ghost" id="line-test-btn" style="padding:3px 9px; font-size:11.5px; border-color:#22c55e; color:#86efac;">📨 測試 LINE 推播</button>
+      </div>
+      <div id="px-orphan-bar" style="display:none; margin-top:8px; font-size:12px; color:#fde047; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.4); border-radius:8px; padding:7px 10px;"></div>
 
       <!-- Binance Real-Time Account & Live Positions Panel -->
       <div style="margin-top:12px; padding-top:10px; border-top:1px solid rgba(245,158,11,0.22);">
@@ -2214,6 +2219,17 @@
         updEl.textContent = `${modeTag}｜${tStr}`;
         updEl.style.color = d.stream_connected ? "#4ade80" : "var(--muted)";
       }
+      const orphanEl = document.getElementById("px-orphan-bar");
+      if (orphanEl) {
+        const orps = Array.isArray(d.adopted_orphans) ? d.adopted_orphans : [];
+        if (orps.length) {
+          orphanEl.style.display = "block";
+          orphanEl.innerHTML = "🛡️ <b>已自動接管保護幣安孤兒倉位（毫秒 4 階止盈＋原生止損）：</b>" +
+            orps.map(o => `${o.symbol} ${String(o.side || '').toUpperCase()} ${o.leverage}x（SL: ${o.sl_price || '補掛中'}）`).join(" ｜ ");
+        } else {
+          orphanEl.style.display = "none";
+        }
+      }
 
       if (!tbody) return;
       if (d.positions_error) {
@@ -2229,6 +2245,47 @@
       }
       tbody.innerHTML = rowsHtml;
     }
+    async function refreshLineStatus() {
+      try {
+        const res = await fetch("/api/line/status");
+        const st = await res.json();
+        const el = document.getElementById("line-status-txt");
+        if (!el) return;
+        if (st.active) {
+          const lastStr = st.last_sent_ts ? `｜上次推播 ${new Date(st.last_sent_ts * 1000).toLocaleTimeString("zh-TW", { hour12: false })} (${st.last_event || ''})` : "";
+          el.innerHTML = `✅ <b>LINE 官方推播已啟用</b>（${st.user_id_masked}｜本月已發 ${st.month_sent}/${st.monthly_quota_hint} 則${lastStr}）`;
+          el.style.color = "#4ade80";
+        } else {
+          const det = st.detected_user_id ? `（已自動偵測 User ID: <code>${st.detected_user_id}</code>）` : "";
+          el.innerHTML = `💬 <b>LINE 推播未設定</b>：於 <code>.env</code> 填入 <code>LINE_CHANNEL_ACCESS_TOKEN</code> 與 <code>LINE_USER_ID</code> 即可秒收開倉/TP/停損/換IP/LoRA通知${det}`;
+          el.style.color = "#fde047";
+        }
+      } catch (_) {}
+    }
+    const lineTestBtn = document.getElementById("line-test-btn");
+    if (lineTestBtn) {
+      lineTestBtn.addEventListener("click", async () => {
+        lineTestBtn.textContent = "發送中...";
+        try {
+          const res = await fetch("/api/line/test", { method: "POST" });
+          const d = await res.json();
+          const el = document.getElementById("line-status-txt");
+          if (d.ok) {
+            if (el) { el.textContent = "✅ LINE 測試訊息已發送成功！請檢查手機 LINE。"; el.style.color = "#4ade80"; }
+          } else {
+            if (el) { el.textContent = `⚠️ LINE 推播未通過：${d.error || d.detail || '未知錯誤'}`; el.style.color = "#f87171"; }
+          }
+          setTimeout(refreshLineStatus, 3500);
+        } catch (e) {
+          alert("LINE 測試失敗：" + e);
+        } finally {
+          lineTestBtn.textContent = "📨 測試 LINE 推播";
+        }
+      });
+    }
+    refreshLineStatus();
+    setInterval(refreshLineStatus, 60000);
+
     let _pxRefreshing = false;
     let _pxBackoffUntil = 0;
     let _pxConfigured = false;

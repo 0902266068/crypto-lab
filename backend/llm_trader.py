@@ -1324,6 +1324,7 @@ def ask_ollama_gate(
 籌碼分佈(POC/套牢盤)：{row.get('chip_text') or '無'}
 {row.get('tv_text') or 'TradingView指標：無'}
 {row.get('smc_text') or '聰明錢SMC：無'}
+合約衍生品(資金費率/OI)：{row.get('deriv_text') or '無'}
 看跌反轉訊號：{row.get('bear_txt') or '無'}
 RSI：{row.get('rsi14')}
 

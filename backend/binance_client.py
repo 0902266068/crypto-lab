@@ -31,6 +31,8 @@ from urllib.parse import urlencode
 
 import httpx
 
+from backend import line_notifier
+
 BASE_URL = "https://fapi.binance.com"
 FSTREAM_WS_URL = "wss://fstream.binance.com/ws"
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
@@ -222,7 +224,100 @@ def _request(
 
 _VOL_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
 _VOL_LOCK = threading.Lock()
+_FUND_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
+_FUND_LOCK = threading.Lock()
+_OI_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_OI_LOCK = threading.Lock()
 MIN_FUTURES_24H_VOL_USDT = 30_000_000.0  # Institutional liquidity floor ($30M/24h): bans erratic illiquid micro-caps!
+
+
+def get_futures_funding_rates(force: bool = False) -> Dict[str, float]:
+    """Fetch & cache real-time perpetual funding rates for ALL Binance USDT-M pairs in 1 call (60s TTL)."""
+    with _FUND_LOCK:
+        if not force and _FUND_CACHE["map"] and (time.time() - _FUND_CACHE["ts"] < 60):
+            return _FUND_CACHE["map"]
+    data, err = _request("GET", "/fapi/v1/premiumIndex", auth=False, timeout=8.0)
+    if err or not isinstance(data, list):
+        return _FUND_CACHE["map"]
+    out: Dict[str, float] = {}
+    for it in data:
+        sym = str(it.get("symbol") or "").upper()
+        if sym.endswith("USDT"):
+            try:
+                out[sym] = float(it.get("lastFundingRate") or 0.0)
+            except (TypeError, ValueError):
+                pass
+    if out:
+        with _FUND_LOCK:
+            _FUND_CACHE["map"] = out
+            _FUND_CACHE["ts"] = time.time()
+    return _FUND_CACHE["map"]
+
+
+def get_symbol_oi_stats(symbol: str, force: bool = False) -> Dict[str, Any]:
+    """Fetch & cache 4H Open Interest history (4H & 12H OI delta %) for institutional positioning."""
+    sym = (symbol or "").upper().strip()
+    if not sym.endswith("USDT"):
+        return {}
+    now = time.time()
+    with _OI_LOCK:
+        cached = _OI_CACHE.get(sym)
+        if not force and cached and (now - cached[0] < 180.0):
+            return dict(cached[1])
+    data, err = _request(
+        "GET",
+        "/futures/data/openInterestHist",
+        params={"symbol": sym, "period": "4h", "limit": 6},
+        auth=False,
+        timeout=6.0,
+    )
+    res: Dict[str, Any] = {}
+    if not err and isinstance(data, list) and len(data) >= 2:
+        try:
+            vals = [float(x.get("sumOpenInterest") or 0.0) for x in data]
+            usd_v = float(data[-1].get("sumOpenInterestValue") or 0.0)
+            cur_oi = vals[-1]
+            prev_4h = vals[-2]
+            prev_12h = vals[-4] if len(vals) >= 4 else vals[0]
+            chg_4h = round((cur_oi - prev_4h) / prev_4h * 100.0, 2) if prev_4h > 0 else 0.0
+            chg_12h = round((cur_oi - prev_12h) / prev_12h * 100.0, 2) if prev_12h > 0 else 0.0
+            res = {
+                "oi_chg_4h_pct": chg_4h,
+                "oi_chg_12h_pct": chg_12h,
+                "oi_value_usd": round(usd_v, 2),
+            }
+        except Exception:
+            res = {}
+    with _OI_LOCK:
+        _OI_CACHE[sym] = (now, dict(res))
+    return res
+
+
+def get_symbol_derivatives_context(symbol: str) -> Dict[str, Any]:
+    """Combined free institutional derivatives snapshot: Funding Rate (%) + 4H/12H Open Interest delta (%)."""
+    sym = (symbol or "").upper().strip()
+    if not sym.endswith("USDT"):
+        return {"funding_rate": None, "funding_pct": None, "oi_chg_4h_pct": None, "oi_chg_12h_pct": None, "deriv_text": ""}
+    fr_map = get_futures_funding_rates()
+    fr = fr_map.get(sym)
+    fr_pct = round(fr * 100.0, 4) if fr is not None else None
+    oi = get_symbol_oi_stats(sym) if fr is not None else {}
+    oi_4h = oi.get("oi_chg_4h_pct")
+    oi_12h = oi.get("oi_chg_12h_pct")
+    parts = []
+    if fr_pct is not None:
+        tag = "空頭擁擠" if fr_pct <= -0.03 else ("多頭過熱" if fr_pct >= 0.04 else "中性")
+        parts.append(f"資金費率{fr_pct:+.4f}%({tag})")
+    if oi_4h is not None:
+        parts.append(f"4H OI{oi_4h:+.1f}%/12H {oi_12h:+.1f}%")
+    return {
+        "funding_rate": fr,
+        "funding_pct": fr_pct,
+        "oi_chg_4h_pct": oi_4h,
+        "oi_chg_12h_pct": oi_12h,
+        "oi_value_usd": oi.get("oi_value_usd"),
+        "deriv_text": "｜".join(parts),
+    }
 
 
 def get_futures_24h_volumes(force: bool = False) -> Dict[str, float]:
@@ -465,6 +560,14 @@ def test_connection_and_balances() -> Dict[str, Any]:
 
     if ok:
         ensure_user_stream_started()
+    elif acc_err and "-2015" in acc_err:
+        # Immediately alert user via LINE when ISP rotates dynamic IP (30-min dedup)
+        line_notifier.notify_async(
+            "IP_ERROR_2015",
+            f"⚠️ 幣安 API 遭拒 (-2015)！家裡網路 IP 可能換號，請更新幣安白名單：\n{acc_err}",
+            dedup_key="binance_2015",
+            cooldown_sec=1800,
+        )
 
     return get_live_snapshot()
 
@@ -682,6 +785,75 @@ def _place_native_sl(symbol: str, sl_side: str, sl_price: float, meta: Dict[str,
     return aid, err
 
 
+def get_open_algo_sl_for_symbol(symbol: str) -> Tuple[Optional[int], Optional[float]]:
+    """Inspect Binance exchange-side active Algo STOP_MARKET SL for a symbol."""
+    sym = (symbol or "").upper().strip()
+    res, err = _request("GET", "/fapi/v1/openAlgoOrders", params={"symbol": sym}, auth=True, timeout=6.0)
+    if err:
+        return None, None
+    orders = res if isinstance(res, list) else (res.get("orders") if isinstance(res, dict) else [])
+    for o in (orders or []):
+        if not isinstance(o, dict):
+            continue
+        otype = str(o.get("orderType") or o.get("type") or "").upper()
+        if "STOP" in otype:
+            aid = o.get("algoId") or o.get("orderId")
+            try:
+                tpx = float(o.get("triggerPrice") or o.get("stopPrice") or 0.0)
+            except (TypeError, ValueError):
+                tpx = 0.0
+            if aid and tpx > 0:
+                return int(aid), tpx
+    return None, None
+
+
+def ensure_native_sl_for_position(pos: Dict[str, Any], atr_pct: Optional[float] = None) -> Tuple[bool, float, str]:
+    """Ensure any live Binance position (including adopted orphans!) has a tracked exchange-native Algo SL.
+    Returns (ok, sl_price, status_tag: 'existing' | 'attached_new' | error_msg).
+    """
+    sym = str(pos.get("symbol") or "").upper().strip()
+    side_u = str(pos.get("side") or "LONG").upper()
+    entry = float(pos.get("entryPrice") or 0.0)
+    mark = float(pos.get("markPrice") or entry)
+    if not sym or entry <= 0:
+        return False, 0.0, "invalid_pos"
+    sl_side = "SELL" if side_u == "LONG" else "BUY"
+
+    # 1. Check if exchange ALREADY has an active Algo STOP_MARKET SL
+    aid, tpx = get_open_algo_sl_for_symbol(sym)
+    if aid and tpx and tpx > 0:
+        _ACTIVE_SL_ORDERS[sym] = {
+            "algoId": aid,
+            "orderId": aid,
+            "last_sl": tpx,
+            "last_ts": time.time(),
+            "side": sl_side,
+        }
+        return True, tpx, "existing"
+
+    # 2. No native SL found -> attach a safe ATR-adaptive structural SL immediately!
+    meta = get_futures_symbols().get(sym)
+    if not meta:
+        return False, 0.0, "no_meta"
+    sl_d = min(0.042, max(0.025, float(atr_pct) * 2.3 / 100.0)) if (atr_pct and float(atr_pct) > 0) else 0.032
+    ref_px = entry
+    if side_u == "LONG":
+        sl_px = round(min(ref_px * (1.0 - sl_d), mark * 0.992), 10)
+    else:
+        sl_px = round(max(ref_px * (1.0 + sl_d), mark * 1.008), 10)
+    new_aid, err = _place_native_sl(sym, sl_side, sl_px, meta)
+    if err or not new_aid:
+        return False, sl_px, err or "sl_attach_failed"
+    _ACTIVE_SL_ORDERS[sym] = {
+        "algoId": new_aid,
+        "orderId": new_aid,
+        "last_sl": sl_px,
+        "last_ts": time.time(),
+        "side": sl_side,
+    }
+    return True, sl_px, "attached_new"
+
+
 def sync_binance_trailing_sl(symbol: str, new_sl_price: float) -> Tuple[bool, str]:
     """Move Binance exchange-side Algo STOP_MARKET SL to lock breakeven & trail profit automatically."""
     if not BINANCE_CFG.get("live_enabled") or not BINANCE_CFG.get("place_native_sl"):
@@ -739,7 +911,14 @@ def mirror_trade_to_binance(
             BINANCE_CFG["daily_pnl_date"] = today
             BINANCE_CFG["daily_realized_pnl_usdt"] = 0.0
         if action in ("buy", "short") and BINANCE_CFG["daily_realized_pnl_usdt"] <= BINANCE_CFG["daily_loss_limit_usdt"]:
-            return False, f"觸發幣安單日虧損熔斷 ({BINANCE_CFG['daily_realized_pnl_usdt']:.2f} <= {BINANCE_CFG['daily_loss_limit_usdt']:.2f} USDT)"
+            msg_b = f"觸發幣安單日虧損熔斷 ({BINANCE_CFG['daily_realized_pnl_usdt']:.2f} <= {BINANCE_CFG['daily_loss_limit_usdt']:.2f} USDT)"
+            line_notifier.notify_async(
+                "DAILY_BREAKER",
+                f"🛑 {msg_b}，今日已自動暫停開新倉保護本金！",
+                dedup_key="bn_daily_breaker",
+                cooldown_sec=3600,
+            )
+            return False, msg_b
         order_usdt = min(float(BINANCE_CFG["order_usdt"]), float(BINANCE_CFG["max_order_usdt"]), 50.0)
         max_pos = int(BINANCE_CFG["max_positions"])
         auto_lev = bool(BINANCE_CFG.get("auto_leverage", True))
@@ -818,6 +997,12 @@ def mirror_trade_to_binance(
             aid, _ = _place_native_sl(sym, sl_side, sl_price, meta)
             if aid:
                 _ACTIVE_SL_ORDERS[sym] = {"algoId": aid, "orderId": aid, "last_sl": sl_price, "last_ts": time.time(), "side": sl_side}
+        side_lbl = "做多 LONG" if action == "buy" else "做空 SHORT"
+        sl_txt = f"\n🛡️ 原生硬停損：{sl_price}" if sl_price else ""
+        line_notifier.notify_async(
+            "LIVE_OPEN",
+            f"🚀 幣安實盤開倉：{sym} {side_lbl}\n💰 數量：{qty_str}（{lev_note}／名目 ~{notional:.1f} USDT）\n📍 進場參考價：{price}{sl_txt}",
+        )
         return True, f"幣安實盤已{('做多' if action=='buy' else '做空')} {sym} x {qty_str} ({lev_note} / ~{notional:.1f} USDT)"
 
     elif action in ("sell", "cover"):
@@ -863,7 +1048,16 @@ def mirror_trade_to_binance(
             _ACTIVE_SL_ORDERS.pop(sym, None)
             _request("DELETE", "/fapi/v1/allOpenOrders", params={"symbol": sym}, auth=True)
             _request("DELETE", "/fapi/v1/algoOpenOrders", params={"symbol": sym}, auth=True)
+            upnl = float(target.get("unRealizedProfit") or 0.0)
+            line_notifier.notify_async(
+                "LIVE_CLOSE",
+                f"🏁 幣安實盤平倉：{sym} ({target.get('side')})\n📦 平倉數量：{qty_str} @ {price}\n💵 預估損益：{upnl:+.2f} USDT",
+            )
             return True, f"幣安實盤已平倉 {sym} x {qty_str}"
+        line_notifier.notify_async(
+            "LIVE_TP_STAGE",
+            f"💎 幣安實盤階梯停利落袋 {int(ratio*100)}%：{sym} ({target.get('side')})\n📦 減倉數量：{qty_str} @ {price}\n🛡️ 剩餘倉位自動上移原生保本/階梯止損",
+        )
         return True, f"💎 幣安實盤已分批停利 {int(ratio*100)}% {sym} x {qty_str}（剩餘倉位自動上移止損鎖利）"
 
     return False, f"不支援的動作: {action}"

@@ -19,6 +19,7 @@ from backend.paper_trader import load_state, reset_account, execute_paper_trade,
 from backend import pionex_client
 from backend import binance_client
 from backend import lora_trainer
+from backend import line_notifier
 from backend.llm_trader import (
     fetch_market_news, ask_freellmapi_decision, evaluate_news_credibility_fallback,
     ask_ollama_gate, load_ai_memory, save_ai_memory, reflect_on_trades, reflect_and_learn_async,
@@ -57,7 +58,7 @@ async def lifespan(_app):
 app = FastAPI(title="Crypto & Stock Lab - 量化分析與模擬複盤系統", lifespan=lifespan)
 
 # --- Bank-Grade Remote Phone Read-Only PIN Gate (protects Cloudflare Tunnel / remote access) ---
-_REMOTE_ALLOWED_POSTS = {"/api/remote/login", "/api/backtest", "/api/ai/scan_all"}
+_REMOTE_ALLOWED_POSTS = {"/api/remote/login", "/api/backtest", "/api/ai/scan_all", "/api/line/webhook"}
 _REMOTE_COOKIE_NAME = "_cl_remote"
 
 
@@ -750,6 +751,7 @@ def _scan_one(item):
             "medallion_tp2_pct": med.get("tp2_pct"),
             "medallion_ret12": med.get("ret12", 0.0),
             "medallion_adx": med.get("adx"),
+            "funding_pct": (round(binance_client.get_futures_funding_rates().get(norm_sym, 0.0) * 100.0, 4) if (market == "crypto" and norm_sym in binance_client.get_futures_funding_rates()) else None),
             "tv_st_dir": tv_pro.get("st_dir", 0),
             "tv_adx": tv_pro.get("adx"),
             "tv_sqz_on": tv_pro.get("sqz_on", False),
@@ -980,6 +982,41 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
             veto = f"相對強弱濾網攔截：{r.get('symbol')} 近48H強於BTC ({sym_ret12*100:+.1f}% vs {btc_ret12*100:+.1f}%)，禁空強勢幣防軋空"
         elif side == "buy" and r.get("symbol") != "BTCUSDT" and sym_ret12 < btc_ret12 - 0.01:
             veto = f"相對強弱濾網攔截：{r.get('symbol')} 近48H弱於BTC ({sym_ret12*100:+.1f}% vs {btc_ret12*100:+.1f}%)，禁買弱勢跟跌幣"
+
+    # Institutional Perpetual Derivatives Filter: Funding Rate + 4H/12H Open Interest (OI) Crowd-Trap Shield!
+    if r.get("market") == "crypto":
+        deriv = binance_client.get_symbol_derivatives_context(str(r.get("symbol") or ""))
+        fr_pct = deriv.get("funding_pct")
+        oi_4h = deriv.get("oi_chg_4h_pct")
+        r["funding_pct"] = fr_pct
+        r["oi_chg_4h_pct"] = oi_4h
+        r["oi_chg_12h_pct"] = deriv.get("oi_chg_12h_pct")
+        r["deriv_text"] = deriv.get("deriv_text") or ""
+        if fr_pct is not None:
+            if side == "short":
+                if fr_pct <= -0.05:
+                    veto = veto or f"資金費率極度負值({fr_pct:+.4f}%)，全網空頭過度擁擠，嚴禁追空防暴力軋空"
+                elif fr_pct <= -0.03 and oi_4h is not None and oi_4h >= 3.0:
+                    veto = veto or f"負費率({fr_pct:+.4f}%)＋4H OI暴增({oi_4h:+.1f}%)，偵測主力誘空軋空陷阱"
+                else:
+                    if oi_4h is not None and oi_4h >= 1.5 and fr_pct >= -0.015:
+                        score += 5
+                        notes.append(f"主力增倉壓盤(OI{oi_4h:+.1f}%)")
+                    if fr_pct >= 0.03:
+                        score += 4
+                        notes.append(f"多頭擁擠燃料(費率{fr_pct:+.3f}%)")
+            else:  # buy
+                if fr_pct >= 0.06:
+                    veto = veto or f"資金費率極度過熱({fr_pct:+.4f}%)，全網多頭槓桿擁擠，嚴禁追多防插針清算"
+                elif fr_pct >= 0.04 and oi_4h is not None and oi_4h >= 4.0 and (r.get("rsi14") or 50) >= 60:
+                    veto = veto or f"高費率({fr_pct:+.4f}%)＋4H OI暴衝({oi_4h:+.1f}%)，防多頭清算瀑布"
+                else:
+                    if oi_4h is not None and oi_4h >= 1.5 and fr_pct <= 0.02:
+                        score += 5
+                        notes.append(f"低費率主力增倉(OI{oi_4h:+.1f}%)")
+                    if fr_pct <= -0.02:
+                        score += 4
+                        notes.append(f"空頭擁擠燃料(費率{fr_pct:+.3f}%)")
 
     if side == "buy":
         fib_0, fib_236, fib_500, fib_618, fib_786, fib_1 = (
@@ -1647,6 +1684,195 @@ _TICK_HISTORY: Dict[str, list] = {}  # sym -> list of (ts, price) over last 20s 
 _MS_PRICES: Dict[str, float] = {}  # sym -> latest millisecond mid-price from @bookTicker
 _MS_CLOSE_INFLIGHT: set = set()
 _MS_CLOSE_LOCK = threading.Lock()
+_ORPHAN_POS_LOCK = threading.Lock()
+_ORPHAN_BINANCE_POSITIONS: Dict[str, Dict[str, Any]] = {}  # Live Binance positions NOT in paper_journal.json -> auto-adopted!
+
+
+def _reconcile_binance_orphans() -> list:
+    """Detect any live Binance Futures positions missing from paper_journal.json (e.g. after paper reset
+    or manual Binance App entry), automatically ensure native Algo SL, and enroll them in millisecond TP1-TP4 patrol!
+    """
+    if not binance_client.BINANCE_CFG.get("live_enabled"):
+        with _ORPHAN_POS_LOCK:
+            _ORPHAN_BINANCE_POSITIONS.clear()
+        return []
+    snap = binance_client.get_live_snapshot()
+    if not snap.get("ok"):
+        return []
+    bn_pos_list = snap.get("futures_positions") or []
+    paper_syms = {
+        k.upper()
+        for k, v in (load_state().get("positions") or {}).items()
+        if float(v.get("qty") or 0) > 0
+    }
+    active_bn_syms = {str(p.get("symbol") or "").upper() for p in bn_pos_list if float(p.get("size") or 0) > 0}
+
+    with _ORPHAN_POS_LOCK:
+        for stale in list(_ORPHAN_BINANCE_POSITIONS.keys()):
+            if stale not in active_bn_syms or stale in paper_syms:
+                _ORPHAN_BINANCE_POSITIONS.pop(stale, None)
+
+    adopted_now = []
+    for bp in bn_pos_list:
+        sym = str(bp.get("symbol") or "").upper()
+        if not sym or sym in paper_syms or float(bp.get("size") or 0) <= 0:
+            continue
+        with _ORPHAN_POS_LOCK:
+            already = _ORPHAN_BINANCE_POSITIONS.get(sym)
+        if already:
+            # Refresh live mark/size metadata
+            with _ORPHAN_POS_LOCK:
+                if sym in _ORPHAN_BINANCE_POSITIONS:
+                    _ORPHAN_BINANCE_POSITIONS[sym]["size"] = float(bp.get("size") or 0)
+                    _ORPHAN_BINANCE_POSITIONS[sym]["upnl"] = float(bp.get("unRealizedProfit") or 0)
+            continue
+
+        with _SNAP_LOCK:
+            atr_v = (_CRYPTO_SNAPSHOT.get(sym) or {}).get("tv_atr_pct")
+        ok_sl, sl_px, sl_tag = binance_client.ensure_native_sl_for_position(bp, atr_pct=atr_v)
+        entry_p = float(bp.get("entryPrice") or 0.0)
+        mark_p = float(bp.get("markPrice") or entry_p)
+        side_l = "short" if str(bp.get("side") or "").upper() == "SHORT" else "long"
+        rec = {
+            "symbol": sym,
+            "side": side_l,
+            "avg_price": entry_p,
+            "size": float(bp.get("size") or 0),
+            "leverage": int(bp.get("leverage") or 1),
+            "sl_price": sl_px if sl_px > 0 else None,
+            "sl_status": sl_tag,
+            "peak_pnl_pct": 0.0,
+            "peak_price": mark_p,
+            "tp_stage": 0,
+            "trailing_active": False,
+            "locked_pnl_pct": None,
+            "upnl": float(bp.get("unRealizedProfit") or 0.0),
+            "adopted_at": int(time.time()),
+        }
+        with _ORPHAN_POS_LOCK:
+            _ORPHAN_BINANCE_POSITIONS[sym] = rec
+        adopted_now.append(rec)
+        sl_note = f"沿用既有原生止損 {sl_px}" if sl_tag == "existing" else (f"已自動補掛原生止損 {sl_px}" if sl_tag == "attached_new" else f"止損檢查({sl_tag})")
+        _record_actions([f"🛡️ 自動接管幣安孤兒倉位：{sym} {side_l.upper()} ({rec['leverage']}x｜{sl_note})"])
+        line_notifier.notify_async(
+            "ORPHAN_ADOPT",
+            f"🛡️ 偵測到幣安孤兒倉位，已自動接管毫秒巡檢與4階止盈保護！\n📌 標的：{sym} {side_l.upper()} ({rec['leverage']}x)\n📍 均價：{entry_p}｜目前浮盈：{rec['upnl']:+.2f} USDT\n🔒 {sl_note}",
+            dedup_key=f"orphan_{sym}",
+            cooldown_sec=1800,
+        )
+
+    with _ORPHAN_POS_LOCK:
+        return list(_ORPHAN_BINANCE_POSITIONS.values())
+
+
+def _ms_eval_orphan_binance_pos(sym: str, price: float) -> None:
+    """Millisecond breathable 4-stage TP1-TP4 + SL protection for adopted Binance-only orphan positions."""
+    if not binance_client.BINANCE_CFG.get("live_enabled") or price <= 0:
+        return
+    with _ORPHAN_POS_LOCK:
+        pos = dict(_ORPHAN_BINANCE_POSITIONS.get(sym) or {})
+    if not pos:
+        return
+    pos_side = pos.get("side", "long")
+    avg_p = float(pos.get("avg_price") or 0)
+    if avg_p <= 0:
+        return
+    with _SNAP_LOCK:
+        atr_v = (_CRYPTO_SNAPSHOT.get(sym) or {}).get("tv_atr_pct")
+    tr = _compute_trailing_state(pos, price, atr_pct=atr_v)
+    pnl_pct, new_sl = tr["pnl_pct"], tr["sl_price"]
+
+    # Update orphan tracking state in RAM
+    with _ORPHAN_POS_LOCK:
+        cur = _ORPHAN_BINANCE_POSITIONS.get(sym)
+        if not cur:
+            return
+        old_peak = float(cur.get("peak_pnl_pct") or 0.0)
+        if tr["peak_pnl"] >= old_peak + 0.10 or (tr["trailing_active"] and not cur.get("trailing_active")):
+            cur["peak_pnl_pct"] = tr["peak_pnl"]
+            cur["peak_price"] = tr["peak_price"]
+            cur["sl_price"] = new_sl
+            cur["trailing_active"] = tr["trailing_active"]
+            cur["locked_pnl_pct"] = tr["locked_pnl_pct"]
+            if tr["trailing_active"] and new_sl:
+                threading.Thread(target=binance_client.sync_binance_trailing_sl, args=(sym, new_sl), daemon=True).start()
+
+    # 4-Stage TP1-TP3 partial harvest directly on Binance
+    tp_stage = int(pos.get("tp_stage") or 0)
+    if tp_stage < 3:
+        a_p = max(0.8, min(3.2, float(atr_v))) if (atr_v and float(atr_v) > 0) else 1.8
+        t1_pct = round(max(1.6, min(2.6, a_p * 1.15)), 2)
+        t2_pct = round(max(3.2, min(5.2, a_p * 2.30)), 2)
+        t3_pct = round(max(5.5, min(8.5, a_p * 3.80)), 2)
+        next_s = None
+        if tp_stage == 0 and pnl_pct >= t1_pct:
+            next_s = (1, 0.45, 0.35, f"TP1(+{t1_pct}%)落袋45%→保本+0.35%")
+        elif tp_stage == 1 and pnl_pct >= t2_pct:
+            next_s = (2, 0.5455, round(t1_pct * 0.85, 2), f"TP2(+{t2_pct}%)落袋30%")
+        elif tp_stage == 2 and pnl_pct >= t3_pct:
+            next_s = (3, 0.60, round(t2_pct * 0.85, 2), f"TP3(+{t3_pct}%)落袋15%→TP4吊燈")
+        if next_s is not None:
+            sn, cf, lp, dtxt = next_s
+            lk = f"orphan_tp{sn}:{sym}"
+            with _MS_CLOSE_LOCK:
+                if lk not in _MS_CLOSE_INFLIGHT:
+                    _MS_CLOSE_INFLIGHT.add(lk)
+                    def _run_orphan_tp(s=sym, sp=pos_side, px=price, ap=avg_p, stage_n=sn, frac=cf, lock_p=lp, desc=dtxt, key=lk):
+                        try:
+                            c_side = "cover" if sp == "short" else "sell"
+                            new_lsl = round(ap * (1.0 - lock_p / 100.0 if sp == "short" else 1.0 + lock_p / 100.0), 10)
+                            ok_bn, msg_bn = binance_client.mirror_trade_to_binance(s, c_side, px, partial_ratio=frac)
+                            binance_client.sync_binance_trailing_sl(s, new_lsl)
+                            with _ORPHAN_POS_LOCK:
+                                if s in _ORPHAN_BINANCE_POSITIONS:
+                                    _ORPHAN_BINANCE_POSITIONS[s]["tp_stage"] = stage_n
+                                    _ORPHAN_BINANCE_POSITIONS[s]["sl_price"] = new_lsl
+                                    _ORPHAN_BINANCE_POSITIONS[s]["trailing_active"] = True
+                                    _ORPHAN_BINANCE_POSITIONS[s]["locked_pnl_pct"] = lock_p
+                            _record_actions([f"🛡️💎 孤兒倉位 {s} {desc} ({msg_bn})"])
+                        finally:
+                            with _MS_CLOSE_LOCK:
+                                _MS_CLOSE_INFLIGHT.discard(key)
+                    threading.Thread(target=_run_orphan_tp, daemon=True, name=f"orphan-tp{sn}-{sym}").start()
+                    return
+
+    # Trailing lock or hard SL close directly on Binance
+    hit_close = False
+    c_reason = ""
+    if tr["hit_trailing"]:
+        hit_close, c_reason = True, f"孤兒倉位觸發4階保護停利 {new_sl:.6g} ({pnl_pct:+.2f}%)"
+    elif pos_side == "short" and ((new_sl and price >= new_sl) or pnl_pct <= -4.5):
+        hit_close, c_reason = True, f"孤兒空單觸發硬停損 ({pnl_pct:+.2f}%)"
+    elif pos_side == "long" and ((new_sl and price <= new_sl) or pnl_pct <= -4.5):
+        hit_close, c_reason = True, f"孤兒多單觸發硬停損 ({pnl_pct:+.2f}%)"
+    if hit_close:
+        lk = f"orphan_close:{sym}"
+        with _MS_CLOSE_LOCK:
+            if lk in _MS_CLOSE_INFLIGHT:
+                return
+            _MS_CLOSE_INFLIGHT.add(lk)
+        def _run_orphan_close(s=sym, sp=pos_side, px=price, rsn=c_reason, key=lk):
+            try:
+                c_side = "cover" if sp == "short" else "sell"
+                ok_bn, msg_bn = binance_client.mirror_trade_to_binance(s, c_side, px)
+                with _ORPHAN_POS_LOCK:
+                    _ORPHAN_BINANCE_POSITIONS.pop(s, None)
+                _record_actions([f"🛡️⚡ {rsn}｜{msg_bn}"])
+            finally:
+                with _MS_CLOSE_LOCK:
+                    _MS_CLOSE_INFLIGHT.discard(key)
+        threading.Thread(target=_run_orphan_close, daemon=True, name=f"orphan-close-{sym}").start()
+
+
+def _binance_orphan_guard_loop():
+    """Every 60s, reconcile live Binance positions against paper_journal so ZERO live positions ever go unguarded."""
+    _AUTO_STOP.wait(12)
+    while not _AUTO_STOP.is_set():
+        try:
+            _reconcile_binance_orphans()
+        except Exception:
+            pass
+        _AUTO_STOP.wait(60)
 
 
 def _try_pyramid_scale_in(sym: str, pos: Dict[str, Any], price: float, snap: Dict[str, Any] | None = None) -> Optional[str]:
@@ -1805,6 +2031,11 @@ def _ms_patrol_tick(sym: str, price: float, event_ms: int = 0) -> None:
     state = load_state()
     pos = (state.get("positions") or {}).get(sym)
     if not pos or float(pos.get("qty") or 0) <= 0:
+        # Check if this symbol is an auto-adopted Binance-only orphan position!
+        _ms_eval_orphan_binance_pos(sym, price)
+        AUTO_STATUS["ms_patrol"]["ticks"] += 1
+        AUTO_STATUS["ms_patrol"]["last_ms"] = event_ms or int(time.time() * 1000)
+        AUTO_STATUS["ms_patrol"]["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
         return
 
     pos_side = pos.get("side", "long")
@@ -2415,6 +2646,7 @@ def _start_auto_threads():
     threading.Thread(target=_live_news_loop, daemon=True, name="auto-live-news").start()
     threading.Thread(target=_ai_position_patrol_loop, daemon=True, name="auto-ai-patrol").start()
     threading.Thread(target=_ai_learning_loop, daemon=True, name="auto-ai-learning").start()
+    threading.Thread(target=_binance_orphan_guard_loop, daemon=True, name="auto-binance-orphan-guard").start()
 
 
 @app.get("/api/news/live")
@@ -2654,13 +2886,19 @@ def api_binance_status(request: Request):
 def api_binance_live(request: Request):
     _require_localhost_or_remote_ro(request)
     binance_client.ensure_user_stream_started()
-    return binance_client.get_live_snapshot()
+    snap = binance_client.get_live_snapshot()
+    with _ORPHAN_POS_LOCK:
+        snap["adopted_orphans"] = list(_ORPHAN_BINANCE_POSITIONS.values())
+    return snap
 
 
 @app.post("/api/binance/test")
 def api_binance_test(request: Request):
     _require_localhost(request)
-    return binance_client.test_connection_and_balances()
+    res = binance_client.test_connection_and_balances()
+    if res.get("ok") and binance_client.BINANCE_CFG.get("live_enabled"):
+        threading.Thread(target=_reconcile_binance_orphans, daemon=True, name="orphan-post-test").start()
+    return res
 
 
 @app.post("/api/binance/config")
@@ -2678,4 +2916,38 @@ def api_binance_config(req: PionexConfigRequest, request: Request):
     )
     if err:
         raise HTTPException(status_code=400, detail=err)
+    if st.get("live_enabled"):
+        threading.Thread(target=_reconcile_binance_orphans, daemon=True, name="orphan-post-enable").start()
     return st
+
+
+# --- Official LINE Messaging API Push Alerts ---
+@app.get("/api/line/status")
+def api_line_status(request: Request):
+    _require_localhost_or_remote_ro(request)
+    return line_notifier.get_status()
+
+
+@app.post("/api/line/test")
+def api_line_test(request: Request):
+    _require_localhost(request)
+    ok, err = line_notifier.send_line_push(
+        "TEST",
+        "✅ Crypto-Lab LINE 實盤推播測試成功！\n往後幣安開倉、4階 TP1–TP3 落袋、停損、孤兒倉接管、IP 換號(-2015)與滿千自動 LoRA 都會即時通知你。",
+    )
+    return {"ok": ok, "error": err, "status": line_notifier.get_status()}
+
+
+@app.post("/api/line/webhook")
+async def api_line_webhook(request: Request):
+    """Optional LINE Messaging API webhook: send any message to your LINE Bot to auto-capture your LINE_USER_ID."""
+    try:
+        body = await request.json()
+        for ev in (body.get("events") or []):
+            uid = ((ev.get("source") or {}).get("userId") or "").strip()
+            if uid.startswith("U"):
+                line_notifier.record_webhook_user_id(uid)
+                break
+    except Exception:
+        pass
+    return {"ok": True}

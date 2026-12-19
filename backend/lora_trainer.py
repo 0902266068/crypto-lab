@@ -713,6 +713,14 @@ def _run_lora_supervisor(next_ver: int, clean_n: int, triggered_by: str) -> None
             status="training",
             stage_note=f"正在 RTX 3080 執行 4-bit QLoRA v{next_ver} 微調（基底 {base_model}，{clean_n} 筆）...",
         )
+        try:
+            from backend import line_notifier
+            line_notifier.notify_async(
+                "LORA_START",
+                f"🧬 潔淨樣本已達 {clean_n} 筆！自動啟動 RTX 3080 真 LoRA v{next_ver} 權重微調（基底：{base_model}），交易監控持續正常運作。",
+            )
+        except Exception:
+            pass
         with log_path.open("w", encoding="utf-8") as lf:
             proc = subprocess.Popen(
                 cmd,
@@ -804,6 +812,14 @@ def _run_lora_supervisor(next_ver: int, clean_n: int, triggered_by: str) -> None
             print(f"[lora-trainer] Post-sync warning: {e}")
 
         print(f"[lora-trainer] SUCCESS LoRA v{next_ver} deployed to {LOCAL_TRADER_MODEL} (samples={clean_n}, loss={final_loss})")
+        try:
+            from backend import line_notifier
+            line_notifier.notify_async(
+                "LORA_DONE",
+                f"✅ RTX 3080 真 LoRA v{next_ver} 權重微調完成並已部署上線！\n📊 訓練樣本：{clean_n} 筆｜Final Loss：{final_loss}\n🤖 已燒錄至 {LOCAL_TRADER_MODEL}",
+            )
+        except Exception:
+            pass
 
     except Exception as e:
         err_txt = str(e)[:320]
@@ -815,6 +831,14 @@ def _run_lora_supervisor(next_ver: int, clean_n: int, triggered_by: str) -> None
             last_finished_at=int(time.time()),
             pid=None,
         )
+        try:
+            from backend import line_notifier
+            line_notifier.notify_async(
+                "LORA_ERROR",
+                f"⚠️ LoRA v{next_ver} 微調中斷：{err_txt[:160]}",
+            )
+        except Exception:
+            pass
 
 
 def _compile_merged_into_ollama(merged_dir: Path, ver_tag: str, latest_tag: str) -> Tuple[bool, str]:

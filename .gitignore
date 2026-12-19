@@ -19,6 +19,7 @@ data/uv_cache/
 data/pionex_audit.log
 data/binance_audit.log
 data/binance_cfg.json
+data/line_notify_state.json
 data/tunnel.log
 tools/
 data/pionex_config.json

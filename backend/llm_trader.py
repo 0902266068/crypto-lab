@@ -763,9 +763,10 @@ def sync_local_ollama_trader_model(
 
     env = load_env()
     base_url = (env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
-    use_base = (base_model or BASE_OLLAMA_MODEL).strip()
+    env_base = (env.get("BASE_OLLAMA_MODEL") or "").strip()
+    use_base = (env_base if (not base_model or base_model == BASE_OLLAMA_MODEL) and env_base else (base_model or BASE_OLLAMA_MODEL)).strip()
     if use_base == target_model or use_base == "crypto-trader-ai":
-        use_base = BASE_OLLAMA_MODEL
+        use_base = env_base or BASE_OLLAMA_MODEL
     if lora_trainer is not None and not use_base.startswith("crypto-trader-ai:lora-v"):
         use_base = lora_trainer.get_active_lora_base_model(fallback=use_base)
 

@@ -580,7 +580,13 @@ def _unload_ollama_vram() -> Tuple[bool, str]:
 
 
 def maybe_trigger_auto_lora(clean_samples: Optional[int] = None) -> Dict[str, Any]:
-    """Auto-trigger real RTX 3080 QLoRA fine-tuning once clean_samples hits 1,000 (and every +500 after)."""
+    """Auto-trigger real GPU QLoRA fine-tuning once clean_samples hits 1,000 (and every +500 after).
+    Set LORA_AUTO_ENABLED=false in .env on 4GB laptops to collect samples 24/7 silently and train on desktop!
+    """
+    env = _load_env_map()
+    auto_on = (env.get("LORA_AUTO_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"))
+    if not auto_on:
+        return {"triggered": False, "reason": "筆電省電模式（LORA_AUTO_ENABLED=false）：持續累積潔淨樣本，滿1,000筆可帶回3080桌機練7B真LoRA"}
     if is_lora_training_active():
         return {"triggered": False, "reason": "LoRA 訓練正在進行中"}
 
@@ -666,17 +672,19 @@ def _run_lora_supervisor(next_ver: int, clean_n: int, triggered_by: str) -> None
         _, unload_msg = _unload_ollama_vram()
         print(f"[lora-trainer] {unload_msg}")
 
-        # Safety check GPU temp & free VRAM
+        # Safety check GPU temp & free VRAM (auto-scaled for 4GB RTX 3050 1.5B/3B vs 10GB RTX 3080 7B)
         env_now = probe_lora_environment(force=True, blocking=True)
         temp_c = env_now.get("gpu_temp_c")
         free_mb = int(env_now.get("vram_free_mb") or 0)
-        if temp_c is not None and temp_c >= 83.0:
-            raise RuntimeError(f"RTX 3080 溫度過高 ({temp_c}°C >= 83°C)，安全中止本次 LoRA 訓練")
-        if free_mb > 0 and free_mb < 6500:
-            raise RuntimeError(f"RTX 3080 可用顯存不足 ({free_mb} MiB < 6500 MiB)，請關閉其他吃顯存程式後重試")
-
         st = load_lora_state()
         base_model = st.get("base_hf_model") or DEFAULT_BASE_HF_MODEL
+        is_small_base = any(k in base_model.lower() for k in ("1.5b", "0.5b", "1b", "2b", "3b"))
+        min_free_mb = 2600 if is_small_base else 6500
+        if temp_c is not None and temp_c >= 83.0:
+            raise RuntimeError(f"GPU 溫度過高 ({temp_c}°C >= 83°C)，安全中止本次 LoRA 訓練")
+        if free_mb > 0 and free_mb < min_free_mb:
+            raise RuntimeError(f"GPU 可用顯存不足 ({free_mb} MiB < {min_free_mb} MiB)，請關閉其他吃顯存程式後重試")
+
         out_dir = LORA_ADAPTERS_DIR / f"crypto-trader-v{next_ver}"
         out_dir.mkdir(parents=True, exist_ok=True)
 

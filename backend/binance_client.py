@@ -111,16 +111,78 @@ def _save_persisted_risk_cfg() -> None:
 _load_persisted_risk_cfg()
 
 
-def choose_optimal_leverage(symbol: str, quant_score: Optional[int] = None, atr_pct: Optional[float] = None) -> Tuple[int, str]:
-    """Wall Street Volatility-Adaptive Auto-Leverage (Capital Preservation First, Hard Cap 3x)."""
-    sc = int(quant_score or 80)
-    vol = float(atr_pct) if (atr_pct is not None and atr_pct > 0) else 3.0
+def choose_optimal_leverage(
+    symbol: str,
+    quant_score: Optional[int] = None,
+    atr_pct: Optional[float] = None,
+    ai_confidence: Optional[int] = None,
+    ai_leverage: Optional[int] = None,
+    sl_dist_pct: Optional[float] = None,
+    recent_win_rate: Optional[float] = None,
+    vol_24h: Optional[float] = None,
+) -> Tuple[int, str]:
+    """Wall Street AI + Quant Win-Rate Dynamic Auto-Leverage (1x~10x ISOLATED with Hard Anti-Liquidation Cap).
+    Scales up automatically on ultra-high-conviction low-volatility liquid setups while mathematically
+    guaranteeing full stop-loss hit stays <= ~32% of isolated margin (liquidation >= 3x beyond SL!).
+    """
+    sc = int(quant_score or 82)
+    vol = float(atr_pct) if (atr_pct is not None and atr_pct > 0) else 2.8
+    ai_c = int(ai_confidence) if ai_confidence is not None else sc
     sym = (symbol or "").upper()
-    if sym in _MAJOR_PERPS and vol <= 2.4 and sc >= 90:
-        return 3, f"主流低波({vol:.1f}%)＋SS級({sc}分)→3x"
-    if vol <= 3.8 and sc >= 82:
-        return 2, f"中波({vol:.1f}%)＋高共振({sc}分)→2x"
-    return 1, f"高波保護({vol:.1f}%/{sc}分)→1x"
+    v24 = float(vol_24h) if (vol_24h is not None and vol_24h > 0) else float(get_futures_24h_volumes().get(sym, 0.0))
+    is_major = (sym in _MAJOR_PERPS) or (v24 >= 150_000_000.0)
+
+    # 1. Hard Mathematical Anti-Liquidation Ceiling: SL_dist% * lev <= 32% of isolated margin
+    sl_eff = float(sl_dist_pct) if (sl_dist_pct is not None and sl_dist_pct > 0) else max(2.2, min(4.2, vol * 2.3))
+    liq_safe_cap = max(1, min(10, int(32.0 / max(sl_eff, 1.5))))
+
+    # 2. Volatility & Liquidity Tier Cap
+    if is_major and vol <= 1.8:
+        tier_cap = 10
+    elif (is_major or v24 >= 80_000_000.0) and vol <= 2.4:
+        tier_cap = 8
+    elif vol <= 3.0:
+        tier_cap = 5
+    elif vol <= 3.6:
+        tier_cap = 3
+    else:
+        tier_cap = 2
+
+    # 3. AI + Quant Conviction Target Leverage
+    if sc >= 95 and ai_c >= 88:
+        base_lev = 9
+    elif sc >= 90 and ai_c >= 82:
+        base_lev = 6
+    elif sc >= 87 and ai_c >= 75:
+        base_lev = 4
+    elif sc >= 84 and ai_c >= 65:
+        base_lev = 3
+    else:
+        base_lev = 2
+
+    # Blend with AI Gate's explicit recommended_leverage (respect AI caution, allow AI boost within safe caps)
+    if ai_leverage is not None and int(ai_leverage) >= 1:
+        ai_l = max(1, min(10, int(ai_leverage)))
+        if ai_l < base_lev:
+            target_lev = max(1, int(round((base_lev + ai_l) / 2.0)))
+        else:
+            target_lev = min(10, max(base_lev, ai_l))
+    else:
+        target_lev = base_lev
+
+    # 4. Recent Live/Paper Win-Rate Momentum Throttle (never size up in a cold streak!)
+    wr_tag = ""
+    if recent_win_rate is not None:
+        if recent_win_rate >= 78.0 and sc >= 90:
+            target_lev = min(10, target_lev + 1)
+            wr_tag = f"｜近勝率{recent_win_rate:.0f}%加權"
+        elif recent_win_rate < 55.0:
+            target_lev = max(1, min(target_lev, 2))
+            wr_tag = f"｜近勝率{recent_win_rate:.0f}%降槓桿保護"
+
+    final_lev = max(1, min(10, target_lev, tier_cap, liq_safe_cap))
+    note = f"🤖AI智能{final_lev}x(信心{ai_c}%/量化{sc}分/ATR {vol:.1f}%/SL {sl_eff:.1f}%{wr_tag})"
+    return final_lev, note
 
 
 def _load_env() -> Dict[str, str]:
@@ -901,6 +963,9 @@ def mirror_trade_to_binance(
     quant_score: Optional[int] = None,
     atr_pct: Optional[float] = None,
     partial_ratio: float = 1.0,
+    ai_confidence: Optional[int] = None,
+    ai_leverage: Optional[int] = None,
+    recent_win_rate: Optional[float] = None,
 ) -> Tuple[bool, str]:
     """Guarded live execution mirror on Binance USDT-M Perpetual Futures."""
     with _CFG_LOCK:
@@ -952,10 +1017,24 @@ def mirror_trade_to_binance(
         if any(p["symbol"] == sym for p in open_pos):
             return False, f"幣安已持有 {sym}，避免重複開倉"
 
+        sl_dist_pct = (abs(price - sl_price) / price * 100.0) if (sl_price and price > 0) else None
+        v24_sym = float(vols.get(sym, 0.0)) if vols else 0.0
         if auto_lev:
-            lev, lev_note = choose_optimal_leverage(sym, quant_score, atr_pct)
+            lev, lev_note = choose_optimal_leverage(
+                sym,
+                quant_score=quant_score,
+                atr_pct=atr_pct,
+                ai_confidence=ai_confidence,
+                ai_leverage=ai_leverage,
+                sl_dist_pct=sl_dist_pct,
+                recent_win_rate=recent_win_rate,
+                vol_24h=v24_sym,
+            )
         else:
             lev, lev_note = manual_lev, f"手動{manual_lev}x"
+        # Mandatory exchange-native Algo SL whenever dynamic/manual leverage > 3x!
+        if lev > 3:
+            place_sl = True
         _ensure_isolated_and_leverage(sym, lev)
 
         notional = order_usdt * lev

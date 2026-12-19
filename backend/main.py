@@ -1509,12 +1509,15 @@ def _apply_scan(req: ScanAllRequest, rows):
                             reason = f"{side_cn} {q['summary']}{alpha_tag}"
 
         # AI risk gate: BUY & SHORT entries wait for AI approval; exits (sell/cover) are never delayed.
+        ai_gate_conf: Optional[int] = None
+        ai_gate_lev: Optional[int] = None
         if action in ("buy", "short") and req.ai_gate and req.auto_execute:
             gate, gate_err = ask_ollama_gate(r, req.ollama_model, state.get("trades", []), proposal_side=action)
             side_cn = "做空" if action == "short" else "做多"
             if gate is None:
                 # Resilience: if institutional quant confluence is SS-Grade (>=90/100), allow safe quant fallback during cloud AI outage
                 if (r.get("quant_score") or 0) >= 90:
+                    ai_gate_conf = int(r.get("quant_score") or 90)
                     reason += f"｜AI暫時無回應，啟動量化SS級({r.get('quant_score')}分)自動備援核准"
                 else:
                     action = "hold"
@@ -1523,7 +1526,9 @@ def _apply_scan(req: ScanAllRequest, rows):
                 action = "hold"
                 reason = f"AI({gate['model']})否決{side_cn}：{gate['reason']}"
             else:
-                reason += f"｜AI({gate['model']})核准{side_cn}：{gate['reason']}"
+                ai_gate_conf = gate.get("confidence")
+                ai_gate_lev = gate.get("recommended_leverage")
+                reason += f"｜AI({gate['model']})核准{side_cn}(信心{ai_gate_conf}%/建議{ai_gate_lev}x)：{gate['reason']}"
 
         r["ai_action"] = (
             "🟢 做多" if action == "buy"
@@ -1561,6 +1566,12 @@ def _apply_scan(req: ScanAllRequest, rows):
             return round(max(0.0, min(target, max_single, avail)), 2)
 
         row_atr_pct = r.get("tv_atr_pct")
+        # Recent closed-trade win rate (only activates throttle when >= 6 closed trades exist)
+        _rec_closed = [t for t in (state.get("trades") or []) if t.get("pnl") is not None][:15]
+        _recent_wr = (
+            round(sum(1 for t in _rec_closed if float(t["pnl"]) > 0) / len(_rec_closed) * 100.0, 1)
+            if len(_rec_closed) >= 6 else None
+        )
         if req.auto_execute and action == "buy" and state["cash"] >= 200.0:
             buy_amt = _calc_dynamic_order_amt(state, stop_px, price, q_risk_pct, False, row_atr_pct)
             if buy_amt >= 200.0:
@@ -1579,6 +1590,7 @@ def _apply_scan(req: ScanAllRequest, rows):
                         ok_bn, msg_bn = binance_client.mirror_trade_to_binance(
                             sym, "buy", price, sl_price=init_sl,
                             quant_score=r.get("quant_score"), atr_pct=row_atr_pct,
+                            ai_confidence=ai_gate_conf, ai_leverage=ai_gate_lev, recent_win_rate=_recent_wr,
                         )
                         if ok_bn:
                             actions_taken.append(msg_bn)
@@ -1612,6 +1624,7 @@ def _apply_scan(req: ScanAllRequest, rows):
                         ok_bn, msg_bn = binance_client.mirror_trade_to_binance(
                             sym, "short", price, sl_price=init_sl,
                             quant_score=r.get("quant_score"), atr_pct=row_atr_pct,
+                            ai_confidence=ai_gate_conf, ai_leverage=ai_gate_lev, recent_win_rate=_recent_wr,
                         )
                         if ok_bn:
                             actions_taken.append(msg_bn)

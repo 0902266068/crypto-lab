@@ -1333,7 +1333,8 @@ RSI：{row.get('rsi14')}
 【過去交易教訓】
 {lessons}
 
-請只回傳 JSON：{{"approve": true 或 false, "reason": "30字內繁體中文理由"}}"""
+請綜合技術面、衍生品資金費率/OI、市場情緒與過去勝率教訓，評估這筆交易的預估勝率信心（confidence: 0~100）與建議幣安逐倉槓桿（recommended_leverage: 1~10；高勝率低波主流幣可建議 5~10x，中等共振建議 2~4x，高波或不確定建議 1~2x）。
+請只回傳 JSON：{{"approve": true 或 false, "confidence": 0到100整數, "recommended_leverage": 1到10整數, "reason": "30字內繁體中文理由"}}"""
     # Safe 0% GPU Mode: FreeLLMAPI smart failover handles 24/7 entry gate in ~1.5s with zero RTX 3080 spikes!
     d, err, used = freellm_chat_json(prompt, "", timeout=12.0)
     if d is None:
@@ -1342,7 +1343,15 @@ RSI：{row.get('rsi14')}
     ap = d.get("approve")
     if isinstance(ap, str):
         ap = ap.strip().lower() in ("true", "yes", "是", "核准")
-    result = {"approve": bool(ap), "reason": str(d.get("reason", ""))[:60], "model": tag}
+    ai_conf = max(0, min(100, _to_int(d.get("confidence"), 78 if ap else 35)))
+    ai_lev = max(1, min(10, _to_int(d.get("recommended_leverage"), 3 if ap else 1)))
+    result = {
+        "approve": bool(ap),
+        "confidence": ai_conf,
+        "recommended_leverage": ai_lev,
+        "reason": str(d.get("reason", ""))[:60],
+        "model": tag,
+    }
     try:
         record_ai_gate_sample(row, proposal_side, result)
     except Exception:

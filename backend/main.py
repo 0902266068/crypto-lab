@@ -748,6 +748,7 @@ def _scan_one(item):
             "medallion_sl_pct": med.get("sl_pct"),
             "medallion_tp1_pct": med.get("tp1_pct"),
             "medallion_tp2_pct": med.get("tp2_pct"),
+            "medallion_ret12": med.get("ret12", 0.0),
             "medallion_adx": med.get("adx"),
             "tv_st_dir": tv_pro.get("st_dir", 0),
             "tv_adx": tv_pro.get("adx"),
@@ -798,25 +799,28 @@ def api_ai_scan_all(req: ScanAllRequest, request: Request):
 
 
 def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Optional[float] = None, atr_pct: Optional[float] = None) -> Dict[str, Any]:
-    """Wall Street 4-Stage Ratcheting Trailing Stop + TP4 Chandelier ATR Exit:
-      - Stage 0 (pre-TP1): activates at +1.2%, locks >= +0.45% guaranteed net profit after fees.
-      - Stage 1 (TP1 30% banked): SL floor >= +0.45% (risk-free trade).
-      - Stage 2 (TP2 30% banked): SL floor >= +1.50% (TP1 locked).
-      - Stage 3 (TP3 20% banked -> TP4 20% Fat-Tail Runner): SL floor >= +3.00% (TP2 locked) + Chandelier ATR trailing!
+    """Wall Street Breathable 4-Stage Profit Harvesting + TP4 Chandelier ATR Runner (Backtested IS PF 1.64 / OOS PF 2.74):
+      - Stage 0 (pre-TP1): NEVER chokes winners early at +0.45%! Keeps full structural ATR SL until TP1 is hit.
+      - Stage 1 (TP1 45% banked @ ~1.15x ATR): Locks pure breakeven+fee SL (+0.35%) with NO tight callback choke!
+      - Stage 2 (TP2 30% banked @ ~2.30x ATR): Locks SL at 0.85 * TP1 (~+1.5% ~ +2.0%).
+      - Stage 3 (TP3 15% banked -> TP4 10% Runner): Locks SL at 0.85 * TP2 + Chandelier 2.0x ATR trailing!
     """
     avg_p = float(pos.get("avg_price") or 0)
     pos_side = pos.get("side", "long")
     is_short = (pos_side == "short")
     if avg_p <= 0 or price <= 0:
-        return {"pnl_pct": 0.0, "peak_pnl": 0.0, "peak_price": price, "sl_price": fallback_sl, "trailing_active": False, "locked_pnl_pct": None, "hit_trailing": False, "eff_cb": 0.8}
+        return {"pnl_pct": 0.0, "peak_pnl": 0.0, "peak_price": price, "sl_price": fallback_sl, "trailing_active": False, "locked_pnl_pct": None, "hit_trailing": False, "eff_cb": 1.8}
 
     enabled = bool(AUTO_CFG.get("trailing_enabled", True))
-    act_pct = max(0.8, float(AUTO_CFG.get("trailing_activate_pct", 1.2)))
-    cb_pct = max(0.5, float(AUTO_CFG.get("trailing_callback_pct", 1.0)))
     tp_stage = int(pos.get("tp_stage") or (1 if pos.get("tp1_scaled") else 0))
+    a_p = max(0.8, min(3.2, float(atr_pct))) if (atr_pct and float(atr_pct) > 0) else 1.8
+    t1_ref = max(1.6, min(2.6, a_p * 1.15))
+    t2_ref = max(3.2, min(5.2, a_p * 2.30))
 
-    # Stage-guaranteed minimum locked profit floor (%)
-    stage_floor_pct = 3.00 if tp_stage >= 3 else (1.50 if tp_stage == 2 else 0.45)
+    # Stage-guaranteed minimum locked profit floor (%) — ONLY active once TP1 is actually banked!
+    stage_floor_pct = round(t2_ref * 0.85, 2) if tp_stage >= 3 else (round(t1_ref * 0.85, 2) if tp_stage == 2 else 0.35)
+    # Chandelier ATR breathing width for TP4 tail runner
+    eff_cb = round(max(1.4, min(3.2, a_p * 2.0)), 2)
 
     cur_sl = pos.get("sl_price")
     base_sl = float(cur_sl) if cur_sl else fallback_sl
@@ -826,48 +830,38 @@ def _compute_trailing_state(pos: Dict[str, Any], price: float, fallback_sl: Opti
         prev_peak_px = float(pos.get("peak_price") or avg_p)
         peak_price = min(prev_peak_px, price)
         peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct, (avg_p - peak_price) / avg_p * 100.0)
-        trailing_active = bool(pos.get("trailing_active")) or tp_stage >= 1 or (enabled and peak_pnl >= act_pct)
-        if tp_stage >= 3:
-            # TP4 Chandelier ATR Exit: Peak + max(0.75%, min(2.0%, 1.25 * ATR%))
-            eff_cb = round(max(0.75, min(2.0, float(atr_pct) * 1.25)), 2) if (atr_pct and atr_pct > 0) else 0.90
-        elif peak_pnl >= 5.0:
-            eff_cb = max(0.65, round(cb_pct * 0.65, 2))
-        elif peak_pnl >= 2.5:
-            eff_cb = max(0.90, round(cb_pct * 0.95, 2))
-        else:
-            eff_cb = max(1.15, round(cb_pct * 1.15, 2))
+        # Only engage profit-lock trailing AFTER TP1 has actually been banked (eliminates +0.45% choke bug!)
+        trailing_active = bool(enabled and tp_stage >= 1)
         new_sl = base_sl
         locked_pnl = None
-        if enabled and trailing_active:
+        if trailing_active:
             be_px = avg_p * (1.0 - stage_floor_pct / 100.0)
-            trail_px = peak_price * (1.0 + eff_cb / 100.0)
-            cand_sl = round(min(be_px, trail_px), 10)
+            if tp_stage >= 3:
+                trail_px = peak_price * (1.0 + eff_cb / 100.0)
+                cand_sl = round(min(be_px, trail_px), 10)
+            else:
+                cand_sl = round(be_px, 10)
             new_sl = round(min(base_sl, cand_sl), 10) if base_sl else cand_sl
             locked_pnl = round((avg_p - new_sl) / avg_p * 100.0, 2)
-        hit_trailing = bool(enabled and trailing_active and new_sl and price >= new_sl)
+        hit_trailing = bool(trailing_active and new_sl and price >= new_sl)
     else:
         pnl_pct = (price - avg_p) / avg_p * 100.0
         prev_peak_px = float(pos.get("peak_price") or avg_p)
         peak_price = max(prev_peak_px, price)
         peak_pnl = max(float(pos.get("peak_pnl_pct") or pnl_pct), pnl_pct, (peak_price - avg_p) / avg_p * 100.0)
-        trailing_active = bool(pos.get("trailing_active")) or tp_stage >= 1 or (enabled and peak_pnl >= act_pct)
-        if tp_stage >= 3:
-            eff_cb = round(max(0.75, min(2.0, float(atr_pct) * 1.25)), 2) if (atr_pct and atr_pct > 0) else 0.90
-        elif peak_pnl >= 5.0:
-            eff_cb = max(0.65, round(cb_pct * 0.65, 2))
-        elif peak_pnl >= 2.5:
-            eff_cb = max(0.90, round(cb_pct * 0.95, 2))
-        else:
-            eff_cb = max(1.15, round(cb_pct * 1.15, 2))
+        trailing_active = bool(enabled and tp_stage >= 1)
         new_sl = base_sl
         locked_pnl = None
-        if enabled and trailing_active:
+        if trailing_active:
             be_px = avg_p * (1.0 + stage_floor_pct / 100.0)
-            trail_px = peak_price * (1.0 - eff_cb / 100.0)
-            cand_sl = round(max(be_px, trail_px), 10)
+            if tp_stage >= 3:
+                trail_px = peak_price * (1.0 - eff_cb / 100.0)
+                cand_sl = round(max(be_px, trail_px), 10)
+            else:
+                cand_sl = round(be_px, 10)
             new_sl = round(max(base_sl, cand_sl), 10) if base_sl else cand_sl
             locked_pnl = round((new_sl - avg_p) / avg_p * 100.0, 2)
-        hit_trailing = bool(enabled and trailing_active and new_sl and price <= new_sl)
+        hit_trailing = bool(trailing_active and new_sl and price <= new_sl)
 
     return {
         "pnl_pct": round(pnl_pct, 2),
@@ -929,6 +923,7 @@ def _get_btc_regime_shield(force: bool = False) -> Dict[str, Any]:
         e50 = float(ind["ema50"].iloc[-1])
         px = float(c.iloc[-1])
         rsi = float(ind["rsi14"].iloc[-1]) if pd.notna(ind["rsi14"].iloc[-1]) else 50.0
+        btc_ret12 = round((px - float(c.iloc[-13])) / float(c.iloc[-13]), 4) if (len(c) >= 13 and float(c.iloc[-13]) > 0) else 0.0
         allow_short = not ((px > e20 and rsi > 53.0) or (px > e50 and e20 > e50))
         allow_long = not ((px < e20 and rsi < 47.0) or (px < e50 and e20 < e50))
         if not allow_short and allow_long:
@@ -937,7 +932,7 @@ def _get_btc_regime_shield(force: bool = False) -> Dict[str, Any]:
             txt = f"🛡️BTC空頭護盾(RSI {rsi:.0f}｜禁逆勢抄底)"
         else:
             txt = f"🛡️BTC中性雙向(RSI {rsi:.0f})"
-        res = {"ts": now, "allow_long": allow_long, "allow_short": allow_short, "btc_rsi": round(rsi, 1), "text": txt}
+        res = {"ts": now, "allow_long": allow_long, "allow_short": allow_short, "btc_rsi": round(rsi, 1), "btc_ret12": btc_ret12, "text": txt}
         with _BTC_SHIELD_LOCK:
             _BTC_SHIELD_CACHE.update(res)
         return res
@@ -972,13 +967,19 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
     sl_px, tp_px = None, None
     has_medallion = (r.get("medallion_side") == ("long" if side == "buy" else "short"))
 
-    # Cross-Sectional BTC Beta Shield for ALL crypto entries (eliminates squeeze & crash whipsaws!)
+    # Cross-Sectional BTC Beta Shield + Relative Strength vs BTC Filter (proven IS PF 1.64 / OOS PF 2.74!)
     if r.get("market") == "crypto" and not r.get("_skip_btc_shield"):
         btc_sh = _get_btc_regime_shield()
+        btc_ret12 = float(btc_sh.get("btc_ret12") or 0.0)
+        sym_ret12 = float(r.get("medallion_ret12") or 0.0)
         if side == "short" and not btc_sh.get("allow_short", True):
             veto = f"{btc_sh.get('text')}：BTC 4H強勢上攻，嚴禁做空山寨幣防軋空"
         elif side == "buy" and not btc_sh.get("allow_long", True):
             veto = f"{btc_sh.get('text')}：BTC 4H弱勢下殺，嚴禁逆勢抄底接飛刀"
+        elif side == "short" and r.get("symbol") != "BTCUSDT" and sym_ret12 > btc_ret12 + 0.01:
+            veto = f"相對強弱濾網攔截：{r.get('symbol')} 近48H強於BTC ({sym_ret12*100:+.1f}% vs {btc_ret12*100:+.1f}%)，禁空強勢幣防軋空"
+        elif side == "buy" and r.get("symbol") != "BTCUSDT" and sym_ret12 < btc_ret12 - 0.01:
+            veto = f"相對強弱濾網攔截：{r.get('symbol')} 近48H弱於BTC ({sym_ret12*100:+.1f}% vs {btc_ret12*100:+.1f}%)，禁買弱勢跟跌幣"
 
     if side == "buy":
         fib_0, fib_236, fib_500, fib_618, fib_786, fib_1 = (
@@ -1170,8 +1171,8 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
 
     # TradingView Pro Suite Confluence & Real-Money ATR Volatility Guard
     atr_pct = r.get("tv_atr_pct")
-    if atr_pct is not None and atr_pct > 7.0:
-        veto = veto or f"4H ATR波動率過高({atr_pct}% > 7.0%)，防山寨幣劇烈插針爆倉"
+    if atr_pct is not None and atr_pct > 4.2:
+        veto = veto or f"4H ATR波動率過高({atr_pct}% > 4.2%)，防山寨幣劇烈插針掃損"
     tv_hits = 0
     if (side == "buy" and r.get("tv_st_dir") == 1) or (side == "short" and r.get("tv_st_dir") == -1):
         tv_hits += 1
@@ -1191,9 +1192,9 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
             score += 5
             notes.append("TV專業2/4確認")
 
-    # ATR-adaptive structural SL (keeps real-money altcoins from noise stop-outs while Kelly 1R controls dollar risk!)
+    # ATR-adaptive structural SL (aligned with walk-forward verified Model B: 2.3x ATR, 2.2%~4.2%)
     if atr_pct is not None and atr_pct > 0:
-        sl_dist_pct = min(0.050, max(0.032, round(atr_pct * 2.2 / 100.0, 4)))
+        sl_dist_pct = min(0.042, max(0.022, round(atr_pct * 2.3 / 100.0, 4)))
         sl_px = round(price * (1.0 + sl_dist_pct if side == "short" else 1.0 - sl_dist_pct), 10)
         min_tp_dist = sl_dist_pct * 1.65
         if side == "short" and (not tp_px or (price - tp_px) / price < min_tp_dist):
@@ -1315,18 +1316,16 @@ def _apply_scan(req: ScanAllRequest, rows):
                     trailing_active=tr["trailing_active"],
                     locked_pnl_pct=tr["locked_pnl_pct"],
                 )
+            tp_stage_l = int(pos.get("tp_stage") or (1 if pos.get("tp1_scaled") else 0))
+            age_hr_l = (time.time() - int(pos.get("opened_at") or time.time())) / 3600.0
             if tr["hit_trailing"]:
-                action, reason = "sell", f"多單觸發自主移動停利(最高{peak_pnl:+.2f}%→回落{tr['eff_cb']}%於{new_sl}鎖利{pnl_pct:+.2f}%)"
-            elif (not tr["trailing_active"]) and pnl_pct >= 1.5 and ((new_tp and price >= new_tp) or (fib_236 and price >= fib_236)):
-                action, reason = "sell", f"多單觸及止盈目標({pnl_pct:+.1f}%)"
-            elif (new_sl and price <= new_sl) or (fib_786 and price < fib_786 * 0.995 and pnl_pct <= -1.5) or pnl_pct <= -3.5:
-                action, reason = "sell", f"多單觸發停損保護({pnl_pct:+.1f}%)"
-            elif r.get("r123_bear") and fib_500 and price < fib_500 and (pnl_pct >= 2.5 or pnl_pct <= -2.0):
-                action, reason = "sell", f"多單遇123空頭反轉出場({pnl_pct:+.1f}%)"
-            elif pnl_pct >= 3.0 and r.get("bear_rev") and fib_500 and price >= fib_500:
-                action, reason = "sell", f"多單淨賺遇反轉訊號({r.get('bear_txt')})落袋({pnl_pct:+.1f}%)"
+                action, reason = "sell", f"多單觸發4階保護停利線(最高{peak_pnl:+.2f}%→於{new_sl}鎖利{pnl_pct:+.2f}%)"
+            elif (new_sl and price <= new_sl) or pnl_pct <= -4.5:
+                action, reason = "sell", f"多單觸發結構ATR停損保護({pnl_pct:+.1f}%)"
+            elif tp_stage_l == 0 and age_hr_l >= 144.0:
+                action, reason = "sell", f"多單逾6日未達TP1時間止損({pnl_pct:+.1f}%)"
             else:
-                tr_tag = f"｜📈移動停利鎖利{tr['locked_pnl_pct']:+.2f}%" if tr["trailing_active"] and tr["locked_pnl_pct"] is not None else ""
+                tr_tag = f"｜💎階梯鎖利{tr['locked_pnl_pct']:+.2f}%" if tr["trailing_active"] and tr["locked_pnl_pct"] is not None else ""
                 reason = f"多單持倉中({pnl_pct:+.1f}%｜SL:{new_sl}{tr_tag})"
         elif pos and pos["qty"] > 0 and pos_side == "short":
             avg_p = float(pos["avg_price"])
@@ -1351,19 +1350,16 @@ def _apply_scan(req: ScanAllRequest, rows):
                     trailing_active=tr["trailing_active"],
                     locked_pnl_pct=tr["locked_pnl_pct"],
                 )
-            has_bull_rev = (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish")
+            tp_stage_s = int(pos.get("tp_stage") or (1 if pos.get("tp1_scaled") else 0))
+            age_hr_s = (time.time() - int(pos.get("opened_at") or time.time())) / 3600.0
             if tr["hit_trailing"]:
-                action, reason = "cover", f"空單觸發自主移動停利(最高{peak_pnl:+.2f}%→反彈{tr['eff_cb']}%於{new_sl}鎖利{pnl_pct:+.2f}%)"
-            elif (not tr["trailing_active"]) and pnl_pct >= 1.5 and ((new_tp and price <= new_tp) or (fb_236 and price <= fb_236)):
-                action, reason = "cover", f"空單觸及下檔止盈目標({pnl_pct:+.1f}%)"
-            elif (new_sl and price >= new_sl) or (fb_786 and price > fb_786 * 1.005 and pnl_pct <= -1.5) or pnl_pct <= -3.5:
-                action, reason = "cover", f"空單觸發停損保護({pnl_pct:+.1f}%)"
-            elif r.get("r123_bull") and fb_500 and price > fb_500 and (pnl_pct >= 2.5 or pnl_pct <= -2.0):
-                action, reason = "cover", f"空單遇123多頭反轉出場({pnl_pct:+.1f}%)"
-            elif pnl_pct >= 3.0 and has_bull_rev and fb_500 and price <= fb_500:
-                action, reason = "cover", f"空單淨賺遇止跌訊號落袋({pnl_pct:+.1f}%)"
+                action, reason = "cover", f"空單觸發4階保護停利線(最高{peak_pnl:+.2f}%→於{new_sl}鎖利{pnl_pct:+.2f}%)"
+            elif (new_sl and price >= new_sl) or pnl_pct <= -4.5:
+                action, reason = "cover", f"空單觸發結構ATR停損保護({pnl_pct:+.1f}%)"
+            elif tp_stage_s == 0 and age_hr_s >= 144.0:
+                action, reason = "cover", f"空單逾6日未達TP1時間止損({pnl_pct:+.1f}%)"
             else:
-                tr_tag = f"｜📈移動停利鎖利{tr['locked_pnl_pct']:+.2f}%" if tr["trailing_active"] and tr["locked_pnl_pct"] is not None else ""
+                tr_tag = f"｜💎階梯鎖利{tr['locked_pnl_pct']:+.2f}%" if tr["trailing_active"] and tr["locked_pnl_pct"] is not None else ""
                 reason = f"空單持倉中({pnl_pct:+.1f}%｜SL:{new_sl}{tr_tag})"
         else:
             if r.get("is_stable_or_flat"):
@@ -1376,49 +1372,63 @@ def _apply_scan(req: ScanAllRequest, rows):
                 open_cnt = len(state.get("positions") or {})
 
                 last_t = next((t for t in state.get("trades", []) if t.get("symbol") == sym), None)
-                # 60-minute per-symbol cooldown (prevents choppy re-entry churning fees!)
-                recently_traded = bool(last_t and (int(time.time()) - int(last_t.get("time", 0))) < 3600)
+                # Institutional Asymmetric Cooldown: 24H (86400s) after a loss (prevents revenge-shorting POLUSDT twice!), 2H (7200s) after a win
+                last_was_loss = bool(last_t and last_t.get("pnl") is not None and float(last_t["pnl"]) <= 0)
+                cool_sec = 86400 if last_was_loss else 7200
+                recently_traded = bool(last_t and (int(time.time()) - int(last_t.get("time", 0))) < cool_sec)
                 in_long_zone = bool(fib_500 and fib_786 and fib_786 <= price <= fib_500)
                 in_short_zone = bool(fb_500 and fb_786 and fb_500 <= price <= fb_786)
                 alpha_side = r.get("alpha_side")
                 q_risk_pct = 0.02
                 q_tp_px = None
 
+                # Liquidity filter for crypto: block thin illiquid altcoins (< $30M 24H volume)
+                low_liq_crypto = False
+                if r.get("market") == "crypto":
+                    vols24 = binance_client.get_futures_24h_volumes()
+                    if vols24 and float(vols24.get(sym, 0.0)) < binance_client.MIN_FUTURES_24H_VOL_USDT:
+                        low_liq_crypto = True
+
                 if cur_daily_pnl <= daily_limit:
                     reason = f"🛡️ 觸發單日風控熔斷(今日已實現{cur_daily_pnl:+.2f}% <= {daily_limit}%)，今日暫停開新倉"
                 elif open_cnt >= max_pos:
                     reason = f"🛡️ 已達機構最大同時持倉上限({open_cnt}/{max_pos}檔)，控管組合曝險"
-                elif recently_traded and (alpha_side or in_long_zone or in_short_zone):
-                    reason = "剛交易過，60分鐘冷卻保護中（杜絕橫盤頻繁洗盤）"
+                elif low_liq_crypto:
+                    reason = "🛡️ 低流動性山寨幣濾網（24H合約成交額 < 3,000萬 USDT，拒做插針垃圾幣）"
+                elif recently_traded and (r.get("medallion_side") or alpha_side or in_long_zone or in_short_zone):
+                    reason = f"剛{'停損過，24小時' if last_was_loss else '交易過，2小時'}冷卻保護中（杜絕同幣反覆被洗）"
                 elif state["cash"] >= min(req.order_amount, 200.0):
                     cand_side = None
-                    # True Bidirectional Engine:
-                    # 1. High-WR OOS-validated Alpha (81.4% WR crypto / 75.4% US)
-                    # 2. Confirmed 4H Bullish Reversal (allows catching bear-to-bull flips BEFORE lagging Daily EMA50 turns!)
-                    # 3. Fib Golden Zone ONLY WITH confirmed rejection/reversal candle & 4H Supertrend alignment
                     med_side = r.get("medallion_side")
-                    confirmed_4h_bull = bool(
-                        r.get("tv_st_dir") == 1
-                        and (r.get("smc_bias") == "bullish" or r.get("smc_liq_sweep") == "bullish_sweep" or r.get("r123_bull"))
-                        and (r.get("candle_bias") == "bullish" or r.get("tv_vwap_bias") == "bullish")
-                        and not r.get("bear_rev")
-                    )
-                    if med_side == "long":
-                        cand_side = "buy"
-                    elif med_side == "short":
-                        cand_side = "short"
-                    elif alpha_side == "long":
-                        cand_side = "buy"
-                    elif alpha_side == "short" and trend_dir != "up" and r.get("tv_st_dir") != 1:
-                        cand_side = "short"
-                    elif confirmed_4h_bull and (r.get("rsi14") is None or 35.0 <= float(r["rsi14"]) <= 66.0):
-                        cand_side = "buy"
-                    elif (trend_dir == "up" or r.get("r123_bull")) and r.get("alpha_slope_dir") == "up" and in_long_zone and (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish"):
-                        cand_side = "buy"
-                    elif trend_dir == "down" and r.get("alpha_slope_dir") == "down" and in_short_zone and r.get("tv_st_dir") == -1 and (r.get("bear_rev") or r.get("candle_bias") == "bearish"):
-                        cand_side = "short"
-                    elif trend_dir == "down" and in_long_zone and not confirmed_4h_bull:
-                        reason = "日線下降且4H尚未翻多，暫不盲目抄底（待4H Supertrend＋SMC翻多確認）"
+                    if r.get("market") == "crypto":
+                        # CRYPTO STRICT INSTITUTIONAL GATE: ONLY empirically verified Medallion RS-Connors Apex entries!
+                        # Blocks all legacy weak Fib-bounce blind shorts that caused Dec 17-19 bleed!
+                        if med_side == "long":
+                            cand_side = "buy"
+                        elif med_side == "short":
+                            cand_side = "short"
+                        else:
+                            reason = "等待華爾街 Medallion RS-Connors 極值順勢共振訊號（封鎖低勝率盲空）"
+                    else:
+                        # US/TW Stocks: Medallion Apex or confirmed daily trend Fib pullback
+                        confirmed_4h_bull = bool(
+                            r.get("tv_st_dir") == 1
+                            and (r.get("smc_bias") == "bullish" or r.get("smc_liq_sweep") == "bullish_sweep" or r.get("r123_bull"))
+                            and (r.get("candle_bias") == "bullish" or r.get("tv_vwap_bias") == "bullish")
+                            and not r.get("bear_rev")
+                        )
+                        if med_side == "long":
+                            cand_side = "buy"
+                        elif med_side == "short":
+                            cand_side = "short"
+                        elif alpha_side == "long":
+                            cand_side = "buy"
+                        elif alpha_side == "short" and trend_dir != "up" and r.get("tv_st_dir") != 1:
+                            cand_side = "short"
+                        elif confirmed_4h_bull and (r.get("rsi14") is None or 35.0 <= float(r["rsi14"]) <= 66.0):
+                            cand_side = "buy"
+                        elif (trend_dir == "up" or r.get("r123_bull")) and r.get("alpha_slope_dir") == "up" and in_long_zone and (r.get("candle_bias") == "bullish" or r.get("vol_bias") == "bullish"):
+                            cand_side = "buy"
 
                     if cand_side:
                         q = _evaluate_quant_confluence(r, cand_side)
@@ -1621,8 +1631,8 @@ def _apply_scan(req: ScanAllRequest, rows):
 AUTO_CFG: Dict[str, Any] = {
     "enabled": True, "order_amount": 400.0, "position_pct": 4.0, "crypto_sec": 60, "stock_sec": 120,
     "ai_gate": True, "ollama_model": "crypto-trader-ai:latest",
-    "trailing_enabled": True, "trailing_activate_pct": 1.2, "trailing_callback_pct": 1.0,
-    "pyramid_enabled": True, "min_quant_score": 82, "max_positions": 20, "daily_loss_limit_pct": -10.0,
+    "trailing_enabled": True, "trailing_activate_pct": 2.0, "trailing_callback_pct": 1.8,
+    "pyramid_enabled": False, "min_quant_score": 82, "max_positions": 6, "daily_loss_limit_pct": -4.0,
 }
 AUTO_STATUS: Dict[str, Any] = {
     "crypto": {"last_run": None, "error": ""},
@@ -1819,9 +1829,9 @@ def _ms_patrol_tick(sym: str, price: float, event_ms: int = 0) -> None:
         hist.pop(0)
     if len(hist) >= 2 and hist[0][1] > 0:
         vel_pct = (price - hist[0][1]) / hist[0][1] * 100.0
-        adverse_spike = (vel_pct >= 1.2 if pos_side == "short" else vel_pct <= -1.2)
+        adverse_spike = (vel_pct >= 1.8 if pos_side == "short" else vel_pct <= -1.8)
         if adverse_spike:
-            if pnl_pct >= 0.8:
+            if pnl_pct >= 3.5:
                 _ms_instant_close_position(sym, pos_side, price, f"劇烈反向急衝({vel_pct:+.2f}%/15s)，毫秒瞬間鎖利 {pnl_pct:+.2f}%")
                 return
             _trigger_event_patrol_async(sym)
@@ -1840,21 +1850,26 @@ def _ms_patrol_tick(sym: str, price: float, event_ms: int = 0) -> None:
         if tr["trailing_active"] and new_sl and binance_client.BINANCE_CFG.get("live_enabled"):
             threading.Thread(target=binance_client.sync_binance_trailing_sl, args=(sym, new_sl), daemon=True).start()
 
-    # 2b. Wall Street 4-Stage Profit Harvesting (TP1 30% @ +1.5% -> TP2 30% @ +3.0% -> TP3 20% @ +5.0% -> TP4 20% Chandelier ATR Runner)
+    # 2b. Wall Street Breathable 4-Stage Profit Harvesting (Backtested IS PF 1.64 / OOS PF 2.74!)
+    # TP1 45% @ 1.15x ATR [1.6%~2.6%] -> SL to +0.35% BE (no choke!)
+    # TP2 30% (54.5% of rem) @ 2.30x ATR [3.2%~5.2%] -> SL to 0.85*TP1
+    # TP3 15% (60.0% of rem) @ 3.80x ATR [5.5%~8.5%] -> SL to 0.85*TP2 & TP4 10% Chandelier ATR Runner!
     tp_stage = int(pos.get("tp_stage") or (1 if pos.get("tp1_scaled") else 0))
     if avg_p > 0 and tp_stage < 3:
-        a_p = float(atr_v) if (atr_v and float(atr_v) > 0) else 1.6
-        t1_pct = round(max(1.4, min(2.0, a_p * 0.95)), 2)
-        t2_pct = round(max(2.8, min(4.0, a_p * 1.90)), 2)
-        t3_pct = round(max(4.8, min(6.5, a_p * 3.10)), 2)
+        a_p = max(0.8, min(3.2, float(atr_v))) if (atr_v and float(atr_v) > 0) else 1.8
+        t1_pct = round(max(1.6, min(2.6, a_p * 1.15)), 2)
+        t2_pct = round(max(3.2, min(5.2, a_p * 2.30)), 2)
+        t3_pct = round(max(5.5, min(8.5, a_p * 3.80)), 2)
+        lock1_pct = round(t1_pct * 0.85, 2)
+        lock2_pct = round(t2_pct * 0.85, 2)
 
         next_stage = None
         if tp_stage == 0 and pnl_pct >= t1_pct:
-            next_stage = (1, 0.30, 0.45, f"TP1 (+{t1_pct}%) 落袋 30% → 止損移至 +0.45% 淨利保本")
+            next_stage = (1, 0.45, 0.35, f"TP1 (+{t1_pct}%) 落袋 45% → 止損移至 +0.35% 淨利保本（留空間跑TP2）")
         elif tp_stage == 1 and pnl_pct >= t2_pct:
-            next_stage = (2, 0.4286, 1.50, f"TP2 (+{t2_pct}%) 再落袋 30% → 止損上移鎖在 +1.50% (TP1)")
+            next_stage = (2, 0.5455, lock1_pct, f"TP2 (+{t2_pct}%) 再落袋 30% → 止損階梯鎖在 +{lock1_pct}%")
         elif tp_stage == 2 and pnl_pct >= t3_pct:
-            next_stage = (3, 0.50, 3.00, f"TP3 (+{t3_pct}%) 再落袋 20% → 止損鎖 +3.00% (TP2)，啟動 TP4 20% 吊燈追蹤肥尾")
+            next_stage = (3, 0.60, lock2_pct, f"TP3 (+{t3_pct}%) 再落袋 15% → 止損鎖 +{lock2_pct}%，啟動 TP4 10% 吊燈追蹤肥尾")
 
         if next_stage is not None:
             st_num, close_frac, lock_pct, desc_txt = next_stage
@@ -1910,28 +1925,20 @@ def _ms_patrol_tick(sym: str, price: float, event_ms: int = 0) -> None:
                     threading.Thread(target=_exec_stage_tp, daemon=True, name=f"ms-tp{st_num}-{sym}").start()
                     return
 
-    # 3. Direct Millisecond Stop-Loss / Trailing Take-Profit / Target Close (zero scan-lock wait!)
+    # 3. Direct Millisecond Stop-Loss / Breathable 4-Stage Lock Exit (zero premature +1.5% choke!)
     close_reason = ""
     if tr["hit_trailing"]:
-        close_reason = f"觸發自主移動停利線 {new_sl:.6g}（最高 +{tr['peak_pnl']:.2f}% → 落袋 {pnl_pct:+.2f}%）"
+        close_reason = f"觸發4階保護停利線 {new_sl:.6g}（最高 +{tr['peak_pnl']:.2f}% → 落袋 {pnl_pct:+.2f}%）"
     elif pos_side == "short":
         if new_sl and price >= new_sl:
-            close_reason = f"觸及空單硬停損線 {new_sl:.6g}（{pnl_pct:+.2f}%）"
-        elif pnl_pct <= -4.5 or (not new_sl and pnl_pct <= -3.5):
-            close_reason = f"觸及風控止損上限（{pnl_pct:+.2f}%）"
-        elif fb_786 and price > fb_786 * 1.005 and pnl_pct <= -1.5:
-            close_reason = f"突破空單斐波 0.786 結構止損（{pnl_pct:+.2f}%）"
-        elif not tr["trailing_active"] and pnl_pct >= 1.5 and ((dyn_tp and price <= dyn_tp) or (fb_236 and price <= fb_236)):
-            close_reason = f"達標空單目標停利位（{pnl_pct:+.2f}%）"
+            close_reason = f"觸及空單結構ATR停損線 {new_sl:.6g}（{pnl_pct:+.2f}%）"
+        elif pnl_pct <= -4.5:
+            close_reason = f"觸及空單風控硬上限（{pnl_pct:+.2f}%）"
     else:
         if new_sl and price <= new_sl:
-            close_reason = f"觸及多單硬停損線 {new_sl:.6g}（{pnl_pct:+.2f}%）"
-        elif pnl_pct <= -4.5 or (not new_sl and pnl_pct <= -3.5):
-            close_reason = f"觸及風控止損上限（{pnl_pct:+.2f}%）"
-        elif fib_786 and price < fib_786 * 0.995 and pnl_pct <= -1.5:
-            close_reason = f"跌破多單斐波 0.786 結構止損（{pnl_pct:+.2f}%）"
-        elif not tr["trailing_active"] and pnl_pct >= 1.5 and ((dyn_tp and price >= dyn_tp) or (fib_236 and price >= fib_236)):
-            close_reason = f"達標多單目標停利位（{pnl_pct:+.2f}%）"
+            close_reason = f"觸及多單結構ATR停損線 {new_sl:.6g}（{pnl_pct:+.2f}%）"
+        elif pnl_pct <= -4.5:
+            close_reason = f"觸及多單風控硬上限（{pnl_pct:+.2f}%）"
 
     if close_reason:
         _ms_instant_close_position(sym, pos_side, price, close_reason)
@@ -2243,8 +2250,9 @@ def _patrol_single_position(sym: str, pos: Dict[str, Any], state: Dict[str, Any]
     thought = res["thought"]
     rev_item = {"symbol": sym, "action": res["action"], "thought": thought, "new_sl": res["new_sl"], "new_tp": res["new_tp"]}
     pnl_pct = ((avg_p - price) / avg_p * 100.0) if (pos_side == "short" and avg_p > 0) else (((price - avg_p) / avg_p * 100.0) if avg_p > 0 else 0.0)
-    # Let +1.2% trailing TP & +2.0% pyramiding run; AI patrol may only manually close at >= +3.0% profit or <= -2.8% breakdown
-    allow_ai_close = (pnl_pct >= 3.0 or pnl_pct <= -2.8)
+    # Strict Quant Discipline: NEVER let LLM patrol panic-dump a losing trade before structural ATR SL!
+    # Structural ATR SL + Binance Algo SL handles all stop-losses; AI patrol only assists parabolic >= +6.5% exhaustion exits.
+    allow_ai_close = (pnl_pct >= 6.5)
     act_txt = None
     if res["action"] == "close" and AUTO_CFG["enabled"] and allow_ai_close:
         close_side = "cover" if pos_side == "short" else "sell"

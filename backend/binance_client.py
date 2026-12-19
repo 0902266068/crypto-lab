@@ -220,6 +220,34 @@ def _request(
         return None, f"幣安連線失敗: {str(e)[:120]}"
 
 
+_VOL_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
+_VOL_LOCK = threading.Lock()
+MIN_FUTURES_24H_VOL_USDT = 30_000_000.0  # Institutional liquidity floor ($30M/24h): bans erratic illiquid micro-caps!
+
+
+def get_futures_24h_volumes(force: bool = False) -> Dict[str, float]:
+    """Fetch & cache 24H quoteVolume (USDT) for all Binance USDT-M perpetuals (5-min cache)."""
+    with _VOL_LOCK:
+        if not force and _VOL_CACHE["map"] and (time.time() - _VOL_CACHE["ts"] < 300):
+            return _VOL_CACHE["map"]
+    data, err = _request("GET", "/fapi/v1/ticker/24hr", auth=False, timeout=10.0)
+    if err or not isinstance(data, list):
+        return _VOL_CACHE["map"]
+    out: Dict[str, float] = {}
+    for it in data:
+        sym = str(it.get("symbol") or "").upper()
+        if sym.endswith("USDT"):
+            try:
+                out[sym] = float(it.get("quoteVolume") or 0.0)
+            except (TypeError, ValueError):
+                pass
+    if out:
+        with _VOL_LOCK:
+            _VOL_CACHE["map"] = out
+            _VOL_CACHE["ts"] = time.time()
+    return _VOL_CACHE["map"]
+
+
 def get_futures_symbols(force: bool = False) -> Dict[str, Dict[str, Any]]:
     """Fetch & cache Binance USDT-M Perpetual Futures symbol filters (stepSize, tickSize, minNotional)."""
     with _SYM_LOCK:
@@ -671,13 +699,21 @@ def sync_binance_trailing_sl(symbol: str, new_sl_price: float) -> Tuple[bool, st
     if not meta:
         return False, "no_meta"
 
-    # Place new Algo SL first, then cancel old Algo SL (so position is NEVER unprotected even for 1ms)
-    new_aid, err = _place_native_sl(sym, rec["side"], new_sl_price, meta)
-    if err or not new_aid:
-        return False, err
+    # Binance forbids two concurrent closePosition=true STOP_MARKET orders (-4130):
+    # Cancel old Algo SL first (or all symbol algo orders), then immediately attach the new Algo SL (<60ms)!
     old_aid = rec.get("algoId") or rec.get("orderId")
     if old_aid:
-        _request("DELETE", "/fapi/v1/algoOrder", params={"symbol": sym, "algoId": old_aid}, auth=True)
+        _, c_err = _request("DELETE", "/fapi/v1/algoOrder", params={"symbol": sym, "algoId": old_aid}, auth=True)
+        if c_err:
+            _request("DELETE", "/fapi/v1/algoOpenOrders", params={"symbol": sym}, auth=True)
+    else:
+        _request("DELETE", "/fapi/v1/algoOpenOrders", params={"symbol": sym}, auth=True)
+    new_aid, err = _place_native_sl(sym, rec["side"], new_sl_price, meta)
+    if err and "-4130" in err:
+        _request("DELETE", "/fapi/v1/algoOpenOrders", params={"symbol": sym}, auth=True)
+        new_aid, err = _place_native_sl(sym, rec["side"], new_sl_price, meta)
+    if err or not new_aid:
+        return False, err
     rec["algoId"] = new_aid
     rec["orderId"] = new_aid
     rec["last_sl"] = new_sl_price
@@ -716,11 +752,19 @@ def mirror_trade_to_binance(
         return False, f"幣安合約未上架 {sym}，已略過"
 
     if action in ("buy", "short"):
-        # Wall Street Real-Money Quality Filter: only institutional S+/SS-grade (>=85) & non-erratic (ATR<=5.5%)
+        # Wall Street Real-Money Quality + Liquidity Filter:
+        # 1) Institutional S+/SS-grade (>=85)
+        # 2) Non-erratic 4H volatility (ATR <= 4.2%)
+        # 3) High 24H Perpetual Liquidity (>= $30M USDT) — bans illiquid scam-wick micro-caps like MARSCOIN/GRAM!
         if quant_score is not None and int(quant_score) < 85:
             return False, f"幣安實盤品質濾網：量化分數 {quant_score} < 85（僅實盤執行華爾街頂級訊號）"
-        if atr_pct is not None and float(atr_pct) > 5.5:
-            return False, f"幣安實盤波動保護：{sym} 4H ATR {float(atr_pct):.1f}% > 5.5%，跳過高波山寨幣"
+        if atr_pct is not None and float(atr_pct) > 4.2:
+            return False, f"幣安實盤波動保護：{sym} 4H ATR {float(atr_pct):.1f}% > 4.2%，跳過高波插針山寨幣"
+        vols = get_futures_24h_volumes()
+        if vols:
+            v24 = float(vols.get(sym, 0.0))
+            if v24 < MIN_FUTURES_24H_VOL_USDT:
+                return False, f"幣安實盤流動性濾網：{sym} 24H成交額 {v24/1e6:.1f}M < 30M USDT，拒做低流動性垃圾山寨幣"
         open_pos, pos_err = get_open_futures_positions()
         if pos_err:
             return False, f"查詢幣安持倉失敗，安全略過開倉: {pos_err}"

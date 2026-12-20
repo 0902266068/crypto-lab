@@ -881,14 +881,18 @@ def _scan_one(item):
         }
 
 
-_SCAN_EXEC_LOCK = threading.Lock()
+_SCAN_CRYPTO_LOCK = threading.Lock()
+_SCAN_STOCK_LOCK = threading.Lock()
 
 
 def _run_scan(req: ScanAllRequest, watchlist=None):
+    wl = watchlist or SCAN_WATCHLIST
     with ThreadPoolExecutor(max_workers=12) as ex:
-        rows = list(ex.map(_scan_one, watchlist or SCAN_WATCHLIST))
-    # Serialize scan execution with _SCAN_EXEC_LOCK (NOT TRADE_LOCK!) so /api/paper & /api/auto/status never block on AI calls
-    with _SCAN_EXEC_LOCK:
+        rows = list(ex.map(_scan_one, wl))
+    # Independent per-market execution locks so US stock AI reviews NEVER block 24/7 Binance Live crypto scans!
+    is_stock_only = bool(wl) and all(w[0] != "crypto" for w in wl)
+    lock = _SCAN_STOCK_LOCK if is_stock_only else _SCAN_CRYPTO_LOCK
+    with lock:
         return _apply_scan(req, rows)
 
 
@@ -1439,6 +1443,7 @@ def _evaluate_quant_confluence(r: Dict[str, Any], side: str) -> Dict[str, Any]:
 def _apply_scan(req: ScanAllRequest, rows):
     state = load_state()
     actions_taken = []
+    ai_gate_calls = 0
 
     for r in rows:
         if r.get("error") or r["price"] is None:
@@ -1636,9 +1641,17 @@ def _apply_scan(req: ScanAllRequest, rows):
         ai_gate_conf: Optional[int] = None
         ai_gate_lev: Optional[int] = None
         if action in ("buy", "short") and req.ai_gate and req.auto_execute:
-            gate, gate_err = ask_ollama_gate(r, req.ollama_model, state.get("trades", []), proposal_side=action)
+            if ai_gate_calls >= 6:
+                action = "hold"
+                reason = "本輪AI審核配額已滿(6檔)，下輪60秒自動接續審核"
+                gate, gate_err = None, "quota"
+            else:
+                ai_gate_calls += 1
+                gate, gate_err = ask_ollama_gate(r, req.ollama_model, state.get("trades", []), proposal_side=action)
             side_cn = "做空" if action == "short" else "做多"
-            if gate is None:
+            if gate is None and gate_err == "quota":
+                pass
+            elif gate is None:
                 # Resilience: if institutional quant confluence is SS-Grade (>=90/100), allow safe quant fallback during cloud AI outage
                 if (r.get("quant_score") or 0) >= 90:
                     ai_gate_conf = int(r.get("quant_score") or 90)

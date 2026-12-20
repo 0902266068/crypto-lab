@@ -330,7 +330,7 @@ _FUND_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
 _FUND_LOCK = threading.Lock()
 _OI_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _OI_LOCK = threading.Lock()
-MIN_FUTURES_24H_VOL_USDT = 30_000_000.0  # Institutional liquidity floor ($30M/24h): bans erratic illiquid micro-caps!
+MIN_FUTURES_24H_VOL_USDT = 15_000_000.0  # Institutional liquidity floor ($15M/24h, verified across Top 130 perps: bans illiquid micro-caps)
 
 
 def get_futures_funding_rates(force: bool = False) -> Dict[str, float]:

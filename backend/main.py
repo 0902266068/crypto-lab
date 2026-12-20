@@ -3157,3 +3157,30 @@ def api_meta_status(request: Request):
         "shadow_summary": shadow_logger.summarize_shadow_log(),
         "frozen_models": gate.get("frozen_shadow_models", {}),
     }
+
+
+@app.post("/api/meta/review-proposal")
+async def api_meta_review_proposal(request: Request):
+    """確定性策略提案審核器（純數學紅線，不依賴 LLM，依據 rules_of_thumb.md）。"""
+    _require_localhost_or_remote_ro(request)
+    from neg_results_dataset import proposal_reviewer
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("JSON body must be an object")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"無效的 JSON 提案格式: {exc}")
+    return proposal_reviewer.review(payload)
+
+
+@app.get("/api/meta/rules-of-thumb")
+def api_meta_rules_of_thumb(request: Request):
+    """回傳確定性審核基準（累積試驗數、6 年運氣夏普下限、即時最小名目門檻與 83 筆目錄回歸摘要）。"""
+    _require_localhost_or_remote_ro(request)
+    from neg_results_dataset import proposal_reviewer
+    return {
+        "n_trials_cumulative": proposal_reviewer.N_TRIALS_CUM,
+        "luck_sharpe_ann_6y": round(proposal_reviewer.luck_sharpe(proposal_reviewer.N_TRIALS_CUM, 2180), 4),
+        "min_notional": dict(proposal_reviewer.MIN_NOTIONAL),
+        "catalog_regression": proposal_reviewer.audit_catalog(),
+    }

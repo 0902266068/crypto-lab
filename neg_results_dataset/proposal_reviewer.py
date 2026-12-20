@@ -141,6 +141,31 @@ def luck_sharpe(n_trials: int, T_days: float, periods: int = 365) -> float:
     return float(sr0 * math.sqrt(periods / t_eff))
 
 
+PARAM_ALIASES: Dict[str, str] = {
+    "fee_roundtrip_pct": "fee_roundtrip",
+    "rt_fee": "fee_roundtrip",
+    "fee": "fee_roundtrip",
+    "net_cagr": "cagr",
+    "annual_return": "cagr",
+    "mdd": "mdd_1x",
+    "max_drawdown": "mdd_1x",
+    "sharpe": "net_sharpe",
+    "sharpe_ann": "net_sharpe",
+    "wr": "win_rate",
+    "llm_leverage": "llm_sets_leverage",
+    "oos_tuning": "uses_oos_tuning",
+    "timeframe": "tf",
+}
+
+
+def _normalize_proposal_keys(p: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(p)
+    for alias, canon in PARAM_ALIASES.items():
+        if canon not in out and alias in out and out[alias] is not None:
+            out[canon] = out[alias]
+    return out
+
+
 def review(p: Dict[str, Any]) -> Dict[str, Any]:
     """確定性策略提案審核器。
 
@@ -154,6 +179,7 @@ def review(p: Dict[str, Any]) -> Dict[str, Any]:
       n_trades, boot_ci95_lo, annual_turnover_drag, gross_sharpe,
       uses_funding_contrarian_naked, uses_ml_filter, baseline_net_exp
     """
+    p = _normalize_proposal_keys(p)
     fails: List[str] = []
     warns: List[str] = []
     g = lambda k: p.get(k)
@@ -273,6 +299,16 @@ def review(p: Dict[str, Any]) -> Dict[str, Any]:
         computed["exchange_min_notional_usdt"] = m_not
         computed["required_min_leg_notional_usdt"] = round(m_not * 3.0, 2)
         computed["required_min_capital_2legs_usdt"] = round(m_not * 6.0, 2)
+
+    # 零實證防誤放行保護：若完全沒有提供任何可檢核之數值／風控／成本／容量欄位，禁止靜默放行
+    checkable_keys = (
+        "fee_roundtrip", "tp_pct", "win_rate", "rr", "net_sharpe", "dsr", "mdd_1x",
+        "regimes_pos", "best_regime_share", "leg_notional", "cagr", "n_trades",
+        "boot_ci95_lo", "annual_turnover_drag", "uses_oos_tuning", "llm_sets_leverage",
+        "uses_funding_contrarian_naked", "uses_ml_filter",
+    )
+    if not fails and not any(g(k) is not None for k in checkable_keys):
+        fails.append("缺少可供確定性閘門檢核的數值欄位（夏普/DSR/回撤/成本/容量皆空），不得放行")
 
     verdict = "否決" if fails else ("可進入影子模式驗證" if not warns else "有條件通過")
     return dict(

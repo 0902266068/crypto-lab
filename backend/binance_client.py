@@ -43,6 +43,11 @@ _RATE_LOCK = threading.Lock()
 _LAST_REQ_TS = 0.0
 _MIN_INTERVAL_SEC = 0.15  # <= 6.5 req/s (well under Binance Futures 2400 weight/min)
 
+_TIME_LOCK = threading.Lock()
+_TIME_OFFSET_MS = 0       # (binance_server_ms - local_ms - 250ms safety margin)
+_TIME_SYNC_TS = 0.0
+_TIME_SYNC_TTL_SEC = 600.0
+
 _SYM_LOCK = threading.Lock()
 _SYM_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
 
@@ -232,12 +237,42 @@ def _throttle() -> None:
         _LAST_REQ_TS = time.monotonic()
 
 
+def _sync_server_time_offset(force: bool = False) -> int:
+    """Sync local clock drift against Binance /fapi/v1/time (prevents -1021 after power loss / NTP drift)."""
+    global _TIME_OFFSET_MS, _TIME_SYNC_TS
+    now_mono = time.monotonic()
+    with _TIME_LOCK:
+        if not force and _TIME_SYNC_TS > 0.0 and (now_mono - _TIME_SYNC_TS) < _TIME_SYNC_TTL_SEC:
+            return _TIME_OFFSET_MS
+    try:
+        t0 = time.time()
+        with httpx.Client(timeout=5.0) as client:
+            r = client.get(f"{BASE_URL}/fapi/v1/time")
+        t1 = time.time()
+        if r.status_code == 200:
+            j = r.json()
+            server_ms = int(j.get("serverTime") or 0)
+            if server_ms > 0:
+                local_mid_ms = int(((t0 + t1) / 2.0) * 1000)
+                # Keep signed timestamp ~250ms behind Binance server to never trip ">1000ms ahead"
+                offset = int(server_ms - local_mid_ms - 250)
+                with _TIME_LOCK:
+                    _TIME_OFFSET_MS = offset
+                    _TIME_SYNC_TS = time.monotonic()
+                return offset
+    except Exception:
+        pass
+    with _TIME_LOCK:
+        return _TIME_OFFSET_MS
+
+
 def _request(
     method: str,
     path: str,
     params: Optional[Dict[str, Any]] = None,
     auth: bool = False,
     timeout: float = 10.0,
+    _retry_1021: bool = True,
 ) -> Tuple[Optional[Any], str]:
     _throttle()
     q: Dict[str, Any] = {k: v for k, v in (params or {}).items() if v is not None}
@@ -247,8 +282,9 @@ def _request(
         api_key, api_secret = _get_credentials()
         if not api_key or not api_secret:
             return None, "尚未在 D:\\crypto-lab\\.env 設定 BINANCE_API_KEY / BINANCE_API_SECRET"
-        q["timestamp"] = int(time.time() * 1000)
-        q["recvWindow"] = 6000
+        offset_ms = _sync_server_time_offset(force=False)
+        q["timestamp"] = int(time.time() * 1000) + offset_ms
+        q["recvWindow"] = 10000
         qs = urlencode(q)
         sig = hmac.new(api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
         qs = f"{qs}&signature={sig}"
@@ -276,6 +312,10 @@ def _request(
         except Exception:
             pass
         if r.status_code >= 400:
+            if isinstance(j, dict) and j.get("code") == -1021 and auth and _retry_1021:
+                new_off = _sync_server_time_offset(force=True)
+                _audit("TIME_RESYNC", {"path": path, "new_offset_ms": new_off})
+                return _request(method, path, params=params, auth=auth, timeout=timeout, _retry_1021=False)
             if isinstance(j, dict) and j.get("msg"):
                 return None, f"幣安 API 錯誤 ({j.get('code', r.status_code)}): {j.get('msg')}"
             return None, f"幣安 API HTTP {r.status_code}: {r.text[:160]}"

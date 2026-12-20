@@ -124,7 +124,8 @@ def resample_4h(df1h: pd.DataFrame) -> pd.DataFrame:
         }
     ).dropna(subset=["open", "close"])
     agg = agg.reset_index()
-    agg["open_time"] = (agg["ts"].astype("int64") // 10**6)
+    # Exact epoch milliseconds regardless of Pandas datetime resolution (ms/us/ns)!
+    agg["open_time"] = (agg["ts"].astype("datetime64[ms, UTC]").astype("int64"))
     return agg
 
 
@@ -233,13 +234,13 @@ def generate_signals_1h(
         e50 = pd.Series(c4).ewm(span=50, adjust=False).mean().values
         e100 = pd.Series(c4).ewm(span=100, adjust=False).mean().values
         e200 = pd.Series(c4).ewm(span=200, adjust=False).mean().values
-        t4_ns = df4["ts"].astype("int64").values
+        t4_ms = df4["open_time"].astype("int64").values
         bull4 = (c4 > e100) & (e50 > e200)
         bear4 = (c4 < e100) & (e50 < e200) & (e50 < np.roll(e50, 5))
-        reg4_map[sym] = (t4_ns, bull4, bear4)
+        reg4_map[sym] = (t4_ms, bull4, bear4)
 
     sig_rows: List[Dict[str, Any]] = []
-    shift_3h_ns = int(3 * 3600 * 10**9)
+    shift_3h_ms = int(3 * 3_600_000)
 
     for sym, df in data_1h.items():
         if sym == "BTCUSDT" or sym not in reg4_map:
@@ -253,7 +254,7 @@ def generate_signals_1h(
         c = df["close"].values
         qv24 = df["quote_vol"].rolling(24).sum().values
         ts_arr = df["ts"].values
-        t1_ns = df["ts"].astype("int64").values
+        t1_ms = df["open_time"].astype("int64").values
 
         sc = pd.Series(c)
         e20 = sc.ewm(span=20, adjust=False).mean().values
@@ -275,8 +276,8 @@ def generate_signals_1h(
         rs = pd.Series(res)
         rz = ((rs - rs.rolling(48).mean()) / rs.rolling(48).std().replace(0.0, np.nan)).values
 
-        t4_ns, bull4_arr, bear4_arr = reg4_map[sym]
-        j4_arr = np.searchsorted(t4_ns, t1_ns - shift_3h_ns, side="right") - 1
+        t4_ms, bull4_arr, bear4_arr = reg4_map[sym]
+        j4_arr = np.searchsorted(t4_ms, t1_ms - shift_3h_ms, side="right") - 1
 
         last_sig_i = -100
         for i in range(250, n - 2):

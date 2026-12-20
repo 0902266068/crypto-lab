@@ -298,5 +298,15 @@
         "verdict": "模型無增益（淨期望95%下界<=0），不建議上線"
       }
     }
+  },
+  "multiple_testing_registry": {
+    "v1_meta_sweep_trials": 56,
+    "v1_meta_baseline_trials": 4,
+    "v2_strategy_a_trials": 9,
+    "v2_strategy_b_trials": 3,
+    "v2_strategy_c_trials": 3,
+    "N_trials_v2": 15,
+    "N_trials_cumulative": 75,
+    "pre_registered_before_v2_run": true
   }
 }

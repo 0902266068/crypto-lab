@@ -32,6 +32,12 @@ from urllib.parse import urlencode
 import httpx
 
 from backend import line_notifier
+from meta_lab.shadow_logger import (
+    SMALL_ACCOUNT_RULES,
+    check_small_account_guard,
+    record_closed_trade_outcome,
+    vol_targeted_leverage,
+)
 
 BASE_URL = "https://fapi.binance.com"
 FSTREAM_WS_URL = "wss://fstream.binance.com/ws"
@@ -1052,14 +1058,27 @@ def mirror_trade_to_binance(
         open_pos, pos_err = get_open_futures_positions()
         if pos_err:
             return False, f"查詢幣安持倉失敗，安全略過開倉: {pos_err}"
-        if len(open_pos) >= max_pos:
-            return False, f"已達幣安最大持倉上限 ({len(open_pos)}/{max_pos})"
+        eq_now = float(BINANCE_CFG.get("last_balance_usdt") or 59.2)
+        is_micro = eq_now <= 200.0
+        eff_max_pos = min(max_pos, SMALL_ACCOUNT_RULES["max_positions"]) if is_micro else max_pos
+        if len(open_pos) >= eff_max_pos:
+            return False, f"已達幣安最大持倉上限 ({len(open_pos)}/{eff_max_pos})"
         if any(p["symbol"] == sym for p in open_pos):
             return False, f"幣安已持有 {sym}，避免重複開倉"
+        if is_micro:
+            open_map = {p["symbol"]: p for p in open_pos}
+            ok_g, msg_g = check_small_account_guard(sym, 1 if action == "buy" else -1, open_map, eq_now)
+            if not ok_g:
+                return False, f"小資金硬性風控攔截：{msg_g}"
 
         sl_dist_pct = (abs(price - sl_price) / price * 100.0) if (sl_price and price > 0) else None
         v24_sym = float(vols.get(sym, 0.0)) if vols else 0.0
-        if auto_lev:
+        if is_micro:
+            # Small-account hard rule: fixed 2x~3x leverage determined strictly by ATR volatility target (NOT AI!)
+            lev = vol_targeted_leverage(float(atr_pct or 2.0))
+            lev_note = f"小資金固定波動目標{lev}x(非AI決定)"
+            place_sl = True
+        elif auto_lev:
             lev, lev_note = choose_optimal_leverage(
                 sym,
                 quant_score=quant_score,
@@ -1133,6 +1152,10 @@ def mirror_trade_to_binance(
             _ACTIVE_SL_ORDERS.pop(sym, None)
             return False, f"幣安無 {sym} 持倉"
         ratio = max(0.1, min(1.0, float(partial_ratio or 1.0)))
+        eq_now = float(BINANCE_CFG.get("last_balance_usdt") or 59.2)
+        if eq_now <= 200.0 and SMALL_ACCOUNT_RULES.get("single_exit_only", True) and ratio < 0.99:
+            _audit("LIVE_SINGLE_EXIT_SKIP_PARTIAL", {"symbol": sym, "ratio": round(ratio, 2)})
+            return False, f"小資金單一出場規則：{sym} 跳過分批減倉，統一由單一 TP/SL/時間止損出場"
         raw_close_qty = target["size"] * ratio
         qty_str = _round_step(raw_close_qty, meta["step_size"])
         close_q = float(qty_str)
@@ -1168,6 +1191,10 @@ def mirror_trade_to_binance(
             _request("DELETE", "/fapi/v1/allOpenOrders", params={"symbol": sym}, auth=True)
             _request("DELETE", "/fapi/v1/algoOpenOrders", params={"symbol": sym}, auth=True)
             upnl = float(target.get("unRealizedProfit") or 0.0)
+            try:
+                record_closed_trade_outcome(upnl, max(0.0, float(BINANCE_CFG.get("last_balance_usdt") or 59.2) + upnl))
+            except Exception:
+                pass
             line_notifier.notify_async(
                 "LIVE_CLOSE",
                 f"🏁 幣安實盤平倉：{sym} ({target.get('side')})\n📦 平倉數量：{qty_str} @ {price}\n💵 預估損益：{upnl:+.2f} USDT",

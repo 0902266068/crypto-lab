@@ -3135,3 +3135,25 @@ async def api_line_webhook(request: Request):
     except Exception:
         pass
     return {"ok": True}
+
+
+# --- Local Meta-Labeling Gate, Shadow Log & Small-Account Risk Status ---
+@app.get("/api/meta/status")
+def api_meta_status(request: Request):
+    _require_localhost_or_remote_ro(request)
+    from meta_lab import meta_inference, shadow_logger
+    gate = {}
+    if meta_inference.GATE_REPORT_PATH.exists():
+        try:
+            import json as _json
+            gate = _json.loads(meta_inference.GATE_REPORT_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            gate = {}
+    return {
+        "live_deployment_allowed": meta_inference.is_live_allowed(),
+        "overall_verdict": gate.get("overall_verdict", "尚未完成驗證"),
+        "mode_selected": gate.get("mode_selected", "shadow_only"),
+        "small_account_rules": shadow_logger.SMALL_ACCOUNT_RULES,
+        "shadow_summary": shadow_logger.summarize_shadow_log(),
+        "frozen_models": gate.get("frozen_shadow_models", {}),
+    }

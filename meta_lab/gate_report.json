@@ -1,0 +1,302 @@
+{
+  "overall_verdict": "目標不可達：2021~2026 OOS 無任何組合同時達 WR>=80% 且 RR>=2.0（且95%下界達標）。禁止實盤上線；僅將「淨期望95%下界>0」之可行前緣最佳組合導入影子模式驗證。",
+  "gate_criteria": {
+    "wr": 0.8,
+    "rr": 2.0,
+    "min_n": 100,
+    "wr_ci_lo": 0.7,
+    "min_regimes_pf_gt_1": 2,
+    "exp_ci_lo_gt": 0.0
+  },
+  "live_deployment_allowed": false,
+  "mode_selected": "shadow_only",
+  "1H": {
+    "verdict": "[1H] 目標不可達：OOS 無任何組合同時達 WR>=80% 且 RR>=2.0（且95%下界達標）。以下為真實可行前緣",
+    "passed_count": 0,
+    "best_frontier": [
+      {
+        "tf": "1H",
+        "sl": 1.0,
+        "tp": 3.2,
+        "side": "short",
+        "n": 867,
+        "wr": 0.3714,
+        "rr": 1.7319,
+        "pf": 1.0232,
+        "mdd": -0.3962,
+        "exp": 0.000196,
+        "wr_ci_lo": 0.3192,
+        "wr_ci_hi": 0.4284,
+        "exp_ci_lo": -0.002316,
+        "exp_ci_hi": 0.002868,
+        "regimes_pf_gt_1": 2,
+        "pass_gate": false
+      },
+      {
+        "tf": "1H",
+        "sl": 0.8,
+        "tp": 1.6,
+        "side": "short",
+        "n": 899,
+        "wr": 0.3838,
+        "rr": 1.4153,
+        "pf": 0.8813,
+        "mdd": -0.5226,
+        "exp": -0.000803,
+        "wr_ci_lo": 0.3315,
+        "wr_ci_hi": 0.4392,
+        "exp_ci_lo": -0.002422,
+        "exp_ci_hi": 0.000981,
+        "regimes_pf_gt_1": 1,
+        "pass_gate": false
+      },
+      {
+        "tf": "1H",
+        "sl": 1.0,
+        "tp": 2.0,
+        "side": "short",
+        "n": 909,
+        "wr": 0.3993,
+        "rr": 1.3737,
+        "pf": 0.9133,
+        "mdd": -0.5937,
+        "exp": -0.000685,
+        "wr_ci_lo": 0.354,
+        "wr_ci_hi": 0.447,
+        "exp_ci_lo": -0.002455,
+        "exp_ci_hi": 0.001208,
+        "regimes_pf_gt_1": 1,
+        "pass_gate": false
+      },
+      {
+        "tf": "1H",
+        "sl": 1.0,
+        "tp": 2.6,
+        "side": "short",
+        "n": 838,
+        "wr": 0.3735,
+        "rr": 1.5478,
+        "pf": 0.9228,
+        "mdd": -0.6028,
+        "exp": -0.000651,
+        "wr_ci_lo": 0.32,
+        "wr_ci_hi": 0.4296,
+        "exp_ci_lo": -0.002846,
+        "exp_ci_hi": 0.001748,
+        "regimes_pf_gt_1": 2,
+        "pass_gate": false
+      },
+      {
+        "tf": "1H",
+        "sl": 0.8,
+        "tp": 2.6,
+        "side": "short",
+        "n": 437,
+        "wr": 0.3066,
+        "rr": 1.6819,
+        "pf": 0.7438,
+        "mdd": -0.3724,
+        "exp": -0.00193,
+        "wr_ci_lo": 0.2478,
+        "wr_ci_hi": 0.3663,
+        "exp_ci_lo": -0.003876,
+        "exp_ci_hi": 0.000144,
+        "regimes_pf_gt_1": 0,
+        "pass_gate": false
+      }
+    ]
+  },
+  "4H": {
+    "verdict": "[4H] 目標不可達：OOS 無任何組合同時達 WR>=80% 且 RR>=2.0（且95%下界達標）。以下為真實可行前緣",
+    "passed_count": 0,
+    "best_frontier": [
+      {
+        "tf": "4H",
+        "sl": 0.8,
+        "tp": 1.6,
+        "side": "short",
+        "n": 824,
+        "wr": 0.4333,
+        "rr": 1.3234,
+        "pf": 1.0117,
+        "mdd": -0.5173,
+        "exp": 0.000139,
+        "wr_ci_lo": 0.3613,
+        "wr_ci_hi": 0.5006,
+        "exp_ci_lo": -0.003764,
+        "exp_ci_hi": 0.004358,
+        "regimes_pf_gt_1": 2,
+        "pass_gate": false
+      },
+      {
+        "tf": "4H",
+        "sl": 1.0,
+        "tp": 4.0,
+        "side": "short",
+        "n": 679,
+        "wr": 0.4433,
+        "rr": 1.3344,
+        "pf": 1.0626,
+        "mdd": -0.4851,
+        "exp": 0.000831,
+        "wr_ci_lo": 0.3635,
+        "wr_ci_hi": 0.5152,
+        "exp_ci_lo": -0.004976,
+        "exp_ci_hi": 0.006943,
+        "regimes_pf_gt_1": 1,
+        "pass_gate": false
+      },
+      {
+        "tf": "4H",
+        "sl": 1.0,
+        "tp": 3.2,
+        "side": "short",
+        "n": 674,
+        "wr": 0.4392,
+        "rr": 1.3245,
+        "pf": 1.0372,
+        "mdd": -0.5092,
+        "exp": 0.000498,
+        "wr_ci_lo": 0.3568,
+        "wr_ci_hi": 0.5118,
+        "exp_ci_lo": -0.005005,
+        "exp_ci_hi": 0.006547,
+        "regimes_pf_gt_1": 1,
+        "pass_gate": false
+      },
+      {
+        "tf": "4H",
+        "sl": 1.0,
+        "tp": 2.6,
+        "side": "short",
+        "n": 710,
+        "wr": 0.438,
+        "rr": 1.2798,
+        "pf": 0.9975,
+        "mdd": -0.518,
+        "exp": -3.3e-05,
+        "wr_ci_lo": 0.3609,
+        "wr_ci_hi": 0.5141,
+        "exp_ci_lo": -0.005275,
+        "exp_ci_hi": 0.005349,
+        "regimes_pf_gt_1": 1,
+        "pass_gate": false
+      },
+      {
+        "tf": "4H",
+        "sl": 0.8,
+        "tp": 2.0,
+        "side": "short",
+        "n": 632,
+        "wr": 0.4035,
+        "rr": 1.3997,
+        "pf": 0.9468,
+        "mdd": -0.5559,
+        "exp": -0.000659,
+        "wr_ci_lo": 0.3283,
+        "wr_ci_hi": 0.4821,
+        "exp_ci_lo": -0.005773,
+        "exp_ci_hi": 0.005169,
+        "regimes_pf_gt_1": 2,
+        "pass_gate": false
+      }
+    ]
+  },
+  "shadow_candidates_exp_ci_lo_gt_0": [],
+  "frozen_shadow_models": {
+    "1H_long": {
+      "path": "D:\\crypto-lab\\meta_lab\\models\\meta_1h_long.pkl",
+      "thr": 0.55,
+      "sl_m": 1.3,
+      "tp_m": 1.6,
+      "tmax": 12,
+      "n_fit": 431,
+      "n_cal": 109
+    },
+    "1H_short": {
+      "path": "D:\\crypto-lab\\meta_lab\\models\\meta_1h_short.pkl",
+      "thr": 0.52,
+      "sl_m": 1.3,
+      "tp_m": 1.6,
+      "tmax": 12,
+      "n_fit": 1207,
+      "n_cal": 303
+    },
+    "4H_long": {
+      "path": "D:\\crypto-lab\\meta_lab\\models\\meta_4h_long.pkl",
+      "thr": 0.5,
+      "sl_m": 1.3,
+      "tp_m": 1.8,
+      "tmax": 6,
+      "n_fit": 255,
+      "n_cal": 65
+    },
+    "4H_short": {
+      "path": "D:\\crypto-lab\\meta_lab\\models\\meta_4h_short.pkl",
+      "thr": 0.5,
+      "sl_m": 1.3,
+      "tp_m": 1.8,
+      "tmax": 6,
+      "n_fit": 290,
+      "n_cal": 80
+    }
+  },
+  "baseline_comparison_summary": {
+    "1H": {
+      "long": {
+        "base_exp": -0.002871,
+        "filt_exp": -0.005539,
+        "filt_ci95": [
+          -0.007382,
+          -0.003652
+        ],
+        "lift_ci95": [
+          -0.0042,
+          -0.001142
+        ],
+        "verdict": "模型無增益（淨期望95%下界<=0），不建議上線"
+      },
+      "short": {
+        "base_exp": -0.001557,
+        "filt_exp": -0.001846,
+        "filt_ci95": [
+          -0.003037,
+          -0.000624
+        ],
+        "lift_ci95": [
+          -0.001217,
+          0.00069
+        ],
+        "verdict": "模型無增益（淨期望95%下界<=0），不建議上線"
+      }
+    },
+    "4H": {
+      "long": {
+        "base_exp": -0.003817,
+        "filt_exp": -0.006531,
+        "filt_ci95": [
+          -0.012503,
+          -0.000652
+        ],
+        "lift_ci95": [
+          -0.007799,
+          0.001766
+        ],
+        "verdict": "模型無增益（淨期望95%下界<=0），不建議上線"
+      },
+      "short": {
+        "base_exp": -0.00202,
+        "filt_exp": -0.002655,
+        "filt_ci95": [
+          -0.007778,
+          0.002144
+        ],
+        "lift_ci95": [
+          -0.004604,
+          0.003434
+        ],
+        "verdict": "模型無增益（淨期望95%下界<=0），不建議上線"
+      }
+    }
+  }
+}

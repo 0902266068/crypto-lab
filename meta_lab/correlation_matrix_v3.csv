@@ -1,0 +1,6 @@
+,D_Funding_Arb,E_Multi12_Trend,A_XS_Momentum,B_TS_Trend_2,V1_MeanReversion_4H
+D_Funding_Arb,1.0,0.0376,0.0371,-0.0524,0.002
+E_Multi12_Trend,0.0376,1.0,0.1661,0.5773,0.1388
+A_XS_Momentum,0.0371,0.1661,1.0,0.0083,-0.0003
+B_TS_Trend_2,-0.0524,0.5773,0.0083,1.0,0.1715
+V1_MeanReversion_4H,0.002,0.1388,-0.0003,0.1715,1.0

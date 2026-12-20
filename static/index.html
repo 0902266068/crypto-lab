@@ -563,10 +563,13 @@
         </div>
         <div class="field">
           <label>K線根數</label>
-          <select id="bt-limit" style="width:74px;">
+          <select id="bt-limit" style="width:92px;">
             <option value="300">300</option>
-            <option value="500" selected>500</option>
+            <option value="500">500</option>
             <option value="1000">1000</option>
+            <option value="3000">3000</option>
+            <option value="5000">5000</option>
+            <option value="10000" selected>10000</option>
           </select>
         </div>
         <div class="field">
@@ -1313,7 +1316,7 @@
         params,
       };
       const btn = document.getElementById("bt-run-btn");
-      btn.disabled = true; btn.textContent = "回測運算中...";
+      btn.disabled = true; btn.textContent = limit >= 3000 ? `抓取${limit}根K線回測中...` : "回測運算中...";
       try {
         const res = await fetch("/api/backtest", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
@@ -1331,7 +1334,8 @@
         document.getElementById("bt-win").textContent = `${m.win_rate_pct}%${pfTxt}`;
         const expTxt = m.expectancy !== undefined ? ` ｜ E ${m.expectancy >= 0 ? "+" : ""}${m.expectancy}` : "";
         document.getElementById("bt-dd").textContent = `-${m.max_drawdown_pct}%${expTxt}`;
-        document.getElementById("bt-trades").textContent = `${m.closed_trades ?? m.total_trades} 回合 / 費 ${m.total_fees}`;
+        const barsTag = data.bars_fetched ? `｜${data.bars_fetched.toLocaleString()}根K線` : "";
+        document.getElementById("bt-trades").textContent = `${m.closed_trades ?? m.total_trades} 回合 / 費 ${m.total_fees}${barsTag}`;
 
         eqSeries.setData(data.equity_curve.map(p => ({ time: p.time, value: p.equity })));
         eqChart.timeScale().fitContent();

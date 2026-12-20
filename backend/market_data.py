@@ -4,8 +4,9 @@ import httpx
 import pandas as pd
 import yfinance as yf
 
-# Cache for Binance USDT symbols
+# Cache for Binance USDT symbols & large paginated backtest histories (5-min TTL)
 _CRYPTO_SYMBOLS_CACHE: Dict[str, Any] = {"ts": 0.0, "symbols": []}
+_LARGE_OHLCV_CACHE: Dict[Tuple[str, str, int], Tuple[float, pd.DataFrame]] = {}
 
 POPULAR_US_STOCKS = [
     {"symbol": "NVDA", "name": "NVIDIA 輝達"},
@@ -212,23 +213,66 @@ def to_tradingview_symbol(market: str, symbol: str) -> str:
 def _fetch_binance_ohlcv(symbol: str, interval: str, limit: int = 300) -> pd.DataFrame:
     iv_map = {"5m": "5m", "15m": "15m", "30m": "30m", "45m": "15m", "1h": "1h", "4h": "4h", "1d": "1d", "1wk": "1w"}
     b_iv = iv_map.get(interval, "1h")
-    fetch_limit = min(limit * 3, 1000) if interval == "45m" else min(limit, 1000)
-    params = {"symbol": symbol, "interval": b_iv, "limit": fetch_limit}
-    rows = None
-    # Prefer Binance USDT-M Perpetual Futures klines (exact execution prices + supports Futures-only pairs like HYPE/1000PEPE/XAU!)
+    limit = max(1, min(10000, int(limit or 300)))
+    cache_key = (symbol, interval, limit)
+    if limit >= 1500:
+        cached = _LARGE_OHLCV_CACHE.get(cache_key)
+        if cached and (time.time() - cached[0] < 300.0):
+            return cached[1].copy()
+
+    need = min(limit * 3, 30000) if interval == "45m" else limit
+
+    def _paginate(base_url: str, path: str, max_per_req: int) -> List[Any]:
+        collected: List[Any] = []
+        end_time: Optional[int] = None
+        seen_first: Optional[int] = None
+        # Cap total pages cleanly so 10,000 bars completes in ~7-10 lightweight keep-alive requests (~1.5s)
+        max_pages = max(1, (need + max_per_req - 1) // max_per_req + 1)
+        with httpx.Client(timeout=12.0) as client:
+            for _ in range(max_pages):
+                rem = need - len(collected)
+                if rem <= 0:
+                    break
+                params: Dict[str, Any] = {
+                    "symbol": symbol,
+                    "interval": b_iv,
+                    "limit": min(rem, max_per_req),
+                }
+                if end_time is not None:
+                    params["endTime"] = end_time
+                r = client.get(f"{base_url}{path}", params=params)
+                if r.status_code != 200:
+                    break
+                batch = r.json()
+                if not isinstance(batch, list) or not batch:
+                    break
+                first_ts = int(batch[0][0])
+                if seen_first is not None and first_ts >= seen_first:
+                    break
+                seen_first = first_ts
+                collected = batch + collected
+                if len(batch) < min(rem, max_per_req):
+                    break
+                end_time = first_ts - 1
+        return collected
+
+    rows: List[Any] = []
+    # Prefer Binance USDT-M Perpetual Futures klines (supports 1500/req + exact execution prices + Futures-only pairs!)
     try:
-        with httpx.Client(timeout=8.0) as client:
-            rf = client.get("https://fapi.binance.com/fapi/v1/klines", params=params)
-            if rf.status_code == 200:
-                cand = rf.json()
-                if isinstance(cand, list) and cand:
-                    rows = cand
+        rows = _paginate("https://fapi.binance.com", "/fapi/v1/klines", 1500)
     except Exception:
-        pass
+        rows = []
     if not rows:
-        rows = _binance_get("/api/v3/klines", params=params, timeout=10.0)
+        for base in ("https://data-api.binance.vision", "https://api.binance.com"):
+            try:
+                rows = _paginate(base, "/api/v3/klines", 1000)
+                if rows:
+                    break
+            except Exception:
+                continue
     if not rows:
         raise ValueError(f"找不到加密貨幣數據: {symbol}")
+
     df = pd.DataFrame(
         rows,
         columns=[
@@ -236,13 +280,15 @@ def _fetch_binance_ohlcv(symbol: str, interval: str, limit: int = 300) -> pd.Dat
             "close_time", "qav", "trades", "tbbav", "tbqav", "ignore"
         ],
     )
+    df["open_time"] = df["open_time"].astype("int64")
+    df = df.drop_duplicates(subset=["open_time"]).sort_values("open_time").tail(need)
     out = pd.DataFrame({
-        "time": (df["open_time"].astype("int64") // 1000),
-        "open": df["open"].astype(float),
-        "high": df["high"].astype(float),
-        "low": df["low"].astype(float),
-        "close": df["close"].astype(float),
-        "volume": df["volume"].astype(float),
+        "time": (df["open_time"].values // 1000),
+        "open": df["open"].astype(float).values,
+        "high": df["high"].astype(float).values,
+        "low": df["low"].astype(float).values,
+        "close": df["close"].astype(float).values,
+        "volume": df["volume"].astype(float).values,
     })
     if interval == "45m" and not out.empty:
         out["dt"] = pd.to_datetime(out["time"], unit="s")
@@ -251,22 +297,44 @@ def _fetch_binance_ohlcv(symbol: str, interval: str, limit: int = 300) -> pd.Dat
         }).dropna().tail(limit)
         out["time"] = (out.index.astype("int64") // 10**9)
         out = out.reset_index(drop=True)[["time", "open", "high", "low", "close", "volume"]]
+    else:
+        out = out.tail(limit).reset_index(drop=True)
+
+    if limit >= 1500 and not out.empty:
+        # Evict oldest entries if cache grows beyond 16 items
+        if len(_LARGE_OHLCV_CACHE) >= 16:
+            oldest_k = min(_LARGE_OHLCV_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _LARGE_OHLCV_CACHE.pop(oldest_k, None)
+        _LARGE_OHLCV_CACHE[cache_key] = (time.time(), out.copy())
     return out
 
 
 def _fetch_yfinance_ohlcv(ticker: str, interval: str, limit: int = 300) -> pd.DataFrame:
-    # Map interval to yfinance interval & period
-    iv_cfg = {
-        "5m": ("5m", "15d"),
-        "15m": ("15m", "30d"),
-        "30m": ("30m", "60d"),
-        "45m": ("15m", "45d"),
-        "1h": ("60m", "90d"),
-        "4h": ("60m", "180d"),
-        "1d": ("1d", "2y"),
-        "1wk": ("1wk", "5y"),
-    }
-    yf_iv, period = iv_cfg.get(interval, ("1d", "1y"))
+    limit = max(1, min(10000, int(limit or 300)))
+    # Automatically stretch Yahoo Finance lookback to maximum allowed history when limit > 1000
+    if limit > 1000:
+        iv_cfg = {
+            "5m": ("5m", "60d"),
+            "15m": ("15m", "60d"),
+            "30m": ("30m", "60d"),
+            "45m": ("15m", "60d"),
+            "1h": ("60m", "730d"),
+            "4h": ("60m", "730d"),
+            "1d": ("1d", "max"),
+            "1wk": ("1wk", "max"),
+        }
+    else:
+        iv_cfg = {
+            "5m": ("5m", "15d"),
+            "15m": ("15m", "30d"),
+            "30m": ("30m", "60d"),
+            "45m": ("15m", "45d"),
+            "1h": ("60m", "90d"),
+            "4h": ("60m", "180d"),
+            "1d": ("1d", "2y"),
+            "1wk": ("1wk", "5y"),
+        }
+    yf_iv, period = iv_cfg.get(interval, ("1d", "max" if limit > 1000 else "1y"))
     df = yf.download(ticker, period=period, interval=yf_iv, progress=False, auto_adjust=False)
     if df is None or df.empty:
         return pd.DataFrame()

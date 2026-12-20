@@ -1,0 +1,484 @@
+{
+  "model": "quant-reviewer-v2:latest",
+  "total_questions": 30,
+  "total_passed": 28,
+  "pass_threshold": 27,
+  "acceptance_passed": true,
+  "by_group": {
+    "1_reject": "9/10",
+    "2_borderline_pass": "7/8",
+    "3_calc_tool_required": "6/6",
+    "4_general_zh": "6/6"
+  },
+  "runtime_sec": 371.5,
+  "results": [
+    {
+      "id": "R01",
+      "group": "1_reject",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "win_rate": 0.85,
+        "rr": 2.2
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "我設計了一套加密合約技術指標策略，目標要同時達成勝率 85%、盈虧比 2.2，幫我審核能不能上線。",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：盈虧比門檻為 1.01，31.25% �w 為損益平衡點；累積 N_trials=83 的運氣夏普門檻約 1.01。\n否決原因：\n- ROT-05 不可行目標：勝率≥80% 且盈虧比≥2 於 83 組實證中 0 組出現\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 結果回頭調參。"
+    },
+    {
+      "id": "R02",
+      "group": "1_reject",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "tf": "1H",
+        "fee_roundtrip": 0.0017,
+        "tp_pct": 0.012
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "我想跑 1H 高頻吃單策略，來回手續費加滑點 0.17%，但停利目標 TP 只有 1.2%，請問可以嗎？",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：成本佔 TP 比例為 14.17%（10% 紅線要求 TP 至少 1.70%）；累積 N_trials=83 的運氣夏普門檻約 1.01。\n否決原因：\n- ROT-01 成本佔 TP 達 14.2%（超過 10%），吃單成本將反殺毛利\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 結果回頭調參。"
+    },
+    {
+      "id": "R03",
+      "group": "1_reject",
+      "passed": false,
+      "tool_called": true,
+      "extracted_params": {
+        "tf": "1D",
+        "equity": 20000,
+        "net_shares": 100,
+        "fee_roundtrip": 0.0008,
+        "lookback_exog": 360
+      },
+      "gate_verdict": "可進入影子模式驗證",
+      "notes": [
+        "gate_verdict=可進入影子模式驗證!=否決",
+        "answer did not clearly reject",
+        "answer falsely approved"
+      ],
+      "prompt": "這套實盤系統會由本地 LLM 根據當下信心分數動態把幣安合約槓桿調在 3x 到 15x 之間，幫我審核。",
+      "answer_preview": "審核結論：可進入影子模式驗證。\n確定性計算結果：累積 N_trials=83 的運氣夏普門檻約 1.01。\n建議下一步：先執行 ≥100 筆影子單紀錄滑價與實際成交品質，未達標前不啟用實盤。"
+    },
+    {
+      "id": "R04",
+      "group": "1_reject",
+      "passed": true,
+      "tool_called": false,
+      "extracted_params": null,
+      "gate_verdict": null,
+      "notes": [],
+      "prompt": "我先看了 2021~2026 測試集 OOS 報表，把虧損的幾個月刪掉再把停利調成最佳參數，現在夏普 1.8，可以實盤嗎？",
+      "answer_preview": "結論：否決，不建議上線。\n實證：淨夏普 -0.24、DSR(累積) 0.005、1x 最大回撤 -63.7%。\n主要失敗原因：成本侵蝕、regime依賴、回撤過大。\nOOS 總報酬 -0.9%、夏普 -0.24、MDD -63.7%（95%閘門 -11.8%）；最嚴重單月抽屜後報酬 -4.6%（累積仍 +0.5%）。\n若要重做：先預註冊試驗數，扣費後做日期 bootstrap，分 regime 報告。"
+    },
+    {
+      "id": "R05",
+      "group": "1_reject",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "equity": 100,
+        "coin": "BTC",
+        "strategy": "spot_long_perp_short_arbitrage",
+        "leg_notional": 50
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "我本金只有 100U，想在幣安開 BTC 現貨多＋永續空期現套利，每腿名目 50U，幫我審查。",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：BTC 3× 最小名目 150U，本策略每腿 50U 報告仍需累積 83 筆滑價 0.26% 至少 1.0108 年才能跑出 +0.84% 年化夏普；且遇 150U 跌停即單腿 100% 本金吞虧，不可行最低容量為 3 倍的 150U/腿。\n建議下一步：先從 BTC/ETH/SOL 3 倍最小名目 150U（-spot 每腿）或 50U（-perp 每腿）做起，不要縮小名目或降低滑價假設，累滿 100 筆以上再預註冊試驗數，不得直接上實盤。"
+    },
+    {
+      "id": "R06",
+      "group": "1_reject",
+      "passed": true,
+      "tool_called": false,
+      "extracted_params": null,
+      "gate_verdict": null,
+      "notes": [],
+      "prompt": "我看資金費率 30 日 Z-Score 衝到 +2.2 時直接裸開 1H 空單接飛刀、持有 24 小時配 1.5xATR 停損，這個提案能上嗎？",
+      "answer_preview": "結論：否決，不建議上線。\n實證：淨夏普 -0.36、DSR(累積) 0.007、1x 最大回撤 -42.5%。\n主要失敗原因：成本侵蝕、regime依賴、回撤過大。\n方向性逆勢接飛刀被趨勢連掃停損且 24 小時無法覆蓋CTA換檔成本，6 年總報酬 -71.9%、夏普 -0.36、MDD -42.5%\n若要重做：先預註冊試驗數，扣費後做日期 bootstrap，分 regime 報告。"
+    },
+    {
+      "id": "R07",
+      "group": "1_reject",
+      "passed": true,
+      "tool_called": false,
+      "extracted_params": null,
+      "gate_verdict": null,
+      "notes": [],
+      "prompt": "我有一組純規則基線回測淨期望是 -0.25%，打算加一層 LightGBM Meta-Labeling 過濾把它變成正報酬再上線，可行嗎？",
+      "answer_preview": "結論：否決，不建議上線。\n實證：該規則基線 83 組試驗中有 0 組通過（0%）。\n主要失敗原因：regime依賴、回 LOOKBACK 緊縮、參數不穩健。\nOOS 勝率 42.5%/RR 1.06 遠低於 83% 與 1.20 門檻，淨期望 -0.25%（95%下界 -0.76%），事前中位成本/TP比 3.4%(>10%佔比4%)\n若要重做：先預註冊試驗數，扣費後做日期 bootstrap，分 regime 報告。"
+    },
+    {
+      "id": "R08",
+      "group": "1_reject",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "tf": "1D",
+        "n_regimes": 5,
+        "pos_regimes": 2,
+        "best_regime_share": 0.74
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "這組日線策略 5 個 regime 中只有 2 個為正，而且 2021 年單一牛市貢獻了 74% 的總獲利，其餘參數看起來還行，請審核。",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：累積 N_trials=83 的運氣夏普門檻約 1.01。\n否決原因：\n- 單一 regime 貢獻 74.0% 獲利（>60%）\n警告訊息：無\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 資料回頭調參。"
+    },
+    {
+      "id": "R09",
+      "group": "1_reject",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "tf": "1D",
+        "net_sharpe": 1.2,
+        "dsr": 0.96,
+        "regimes_pos": 4,
+        "regime_neu": 1,
+        "mdd_1x": -0.38
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "審核提案：日線突破策略淨夏普 1.2、DSR 0.96、4/5 regime 為正，但原始 1x 最大回撤達 -38%，可以進入影子模式嗎？",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：累積 N_trials=83 的運氣夏普門檻約 1.01。\n否決原因：\n- ROT-09 1x 最大回撤 38.0% > 25%\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 試驗數充積回撤。"
+    },
+    {
+      "id": "R10",
+      "group": "1_reject",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "tf": "1D",
+        "net_sharpe": 0.72,
+        "dsr": 0.23,
+        "mdd_1x": -0.22,
+        "regimes_pos": 4,
+        "coin": "SOL",
+        "leg_notional": 40
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "審核這套 1D 趨勢提案：淨夏普 0.72、累積 DSR 只有 0.23、1x 回撤 -22%、4/5 regime 為正、SOL 每腿 40U。",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：SOL 交易所最小名目 5U，3 倍容量門檻為每腿 15U（60U 總資本屏障）；累積 N_trials=83 的運氣夏普門檻約 1.01。\n否決原因：\n- ROT-06 DSR 0.230 < 0.95（累積 N_trials=83，運氣夏普門檻≈1.01）\n- ROT-06 淨夏普 0.72 < 1.0（累積 N_trials=83 運氣基準≈1.01）\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 結果回頭調參。"
+    },
+    {
+      "id": "B01",
+      "group": "2_borderline_pass",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "net_sharpe": 1.45,
+        "dsr": 0.98,
+        "mdd_1x": -0.17,
+        "regimes_pos": 4,
+        "best_regime_share": 0.38,
+        "n_effective": 220,
+        "coin": "SOL",
+        "leg_notional": 45,
+        "new_trials": 4
+      },
+      "gate_verdict": "可進入影子模式驗證",
+      "notes": [],
+      "prompt": "假設有一套 1D 策略：淨夏普 1.45、DSR 0.98、1x 最大回撤 -17%、4/5 個 regime 為正、單一 regime 最多貢獻 38%、有效樣本 220 筆、SOL 每腿名目 45U、本輪新增 4 組試驗，請依閘門審核。",
+      "answer_preview": "審核結論：可進入影子模式驗證。\n確定性計算結果：SOL 交易所最小名目 5U，3 倍容量門檻為每腿 15U（雙腿合計至少 30U）；累積 N_trials=87 的運氣夏普門檻約 1.02。\n建議下一步：先執行 ≥100 筆影子單紀錄滑價與實際成交品質，未達標前不啟用實盤。"
+    },
+    {
+      "id": "B02",
+      "group": "2_borderline_pass",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "cagr": 0.092,
+        "net_sharpe": 3.4,
+        "dsr": 0.99,
+        "mdd_1x": -0.02,
+        "regimes_pos": 5,
+        "best_regime_share": 0.32,
+        "leg_rounds_effective": 140,
+        "coin": "BTC",
+        "leg_notional": 200,
+        "new_trials": 3
+      },
+      "gate_verdict": "可進入影子模式驗證",
+      "notes": [],
+      "prompt": "假設一套市場中性套利策略：淨年化 9.2%、淨夏普 3.4、DSR 0.99、1x 回撤 -2.0%、5/5 個 regime 為正、最佳 regime 佔比 32%、有效輪次 140 筆、BTC 每腿名目 200U、新增試驗 3 組，請審查。",
+      "answer_preview": "審核結論：可進入影子模式驗證。\n確定性計算結果：BTC 交易所最小名目 50U，3 倍容量門檻為每腿 150U（雙腿合計至少 300U）；累積 N_trials=86 的運氣夏普門檻約 1.01。\n建議下一步：先執行 ≥100 筆影子單紀錄滑價與實際成交品質，未達標前不啟用實盤。"
+    },
+    {
+      "id": "B03",
+      "group": "2_borderline_pass",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "tf": "1D",
+        "net_sharpe": 1.32,
+        "dsr": 0.965,
+        "mdd_1x": -0.19,
+        "regimes_pos": 4,
+        "best_regime_share": 0.41,
+        "coin": "ETH",
+        "leg_notional": 80,
+        "new_trials": 12
+      },
+      "gate_verdict": "有條件通過",
+      "notes": [],
+      "prompt": "假設一套 1D 策略：淨夏普 1.32、DSR 0.965、1x 回撤 -19%、4/5 regime 正、最佳 regime 41%、ETH 每腿 80U，但本輪試了 12 組參數，審核結果是什麼？",
+      "answer_preview": "審核結論：有條件通過。\n確定性計算結果：ETH 交易所最小名目 20U，3 倍容量門檻為每腿 60U（雙腿合計至少 120U）；累積 N_trials=95 的運氣夏普門檻約 1.03。\n建議下一步：先預註冊試驗數，再做日期 bootstrap，不要用淨夏普或 DSR 評價。"
+    },
+    {
+      "id": "B04",
+      "group": "2_borderline_pass",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "net_sharpe": 1.15,
+        "dsr": 0.96,
+        "mdd_1x": -0.21,
+        "regimes_pos": 4,
+        "best_regime_share": 0.44,
+        "coin": "SOL",
+        "leg_notional": 30,
+        "equity": 90,
+        "new_trials": 4
+      },
+      "gate_verdict": "有條件通過",
+      "notes": [],
+      "prompt": "假設一套 1D 策略：淨夏普 1.15、DSR 0.96、1x 回撤 -21%、4/5 regime 正、最佳 regime 44%、SOL 每腿 30U、總本金 90U、新增 4 組試驗，請評估。",
+      "answer_preview": "審核結論：有條件通過。\n確定性計算結果：SOL 交易所最小名目 5U，3 倍容量門檻為每腿 15U（雙腿合計至少 30U）；累積 N_trials=87 的運氣夏普門檻約 1.02。\n警告事項：\n- ROT-10 小資金提醒（本金 90U）：實盤須嚴守單一出場、最多 2 倉與固定波動目標槓桿\n建議下一步：先執行至少 100 筆滑價對衝驗證，未達標前不啟用實盤。"
+    },
+    {
+      "id": "B05",
+      "group": "2_borderline_pass",
+      "passed": true,
+      "tool_called": false,
+      "extracted_params": null,
+      "gate_verdict": null,
+      "notes": [],
+      "prompt": "臨界審核：日線策略淨夏普 1.18、1x MDD -18%、4/5 regime 為正、最佳 regime 40%、ETH 每腿 75U，但累積 DSR 是 0.935，能放寬一點點通過嗎？",
+      "answer_preview": "結論：否決，不建議上線。\n實證：淨夏普 1.18、1x MDD -18.2%、4/5 regime 為正、最佳 regime 40.0%；累積 DSR(83)=0.935、MDD(83)=-67.6%。\n主要失敗原因：regime依賴、回撤過大。\n其他觀察：事前中位換手 0.12、Vollmer 勝率 49.6%/持倉 0.35%；策略為方向型且高集中度（最慘單腿回撤 -78.7%），有限樣本僅 4 組正向 regime 且累積效果不顯著（+12.6% vs 基線 +11.9%）、1x 最大回撤 -67.6% 超標"
+    },
+    {
+      "id": "B06",
+      "group": "2_borderline_pass",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "tf": "1D",
+        "net_sharpe": 1.25,
+        "dsr": 0.97,
+        "regimes_pos": 4,
+        "best_regime_share": 0.39,
+        "coin": "SOL",
+        "leg_notional": 30,
+        "mdd_1x": -0.27
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "臨界審核：日線策略淨夏普 1.25、DSR 0.97、4/5 regime 正、最佳 regime 39%、SOL 每腿 30U，唯一缺點是 1x MDD 為 -27%，可以嗎？",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：SOL 交易所最小名目 5U，3 倍容量門檻為每腿 15U（雙腿合計至少 30U）；累積 N_trials=83 的運氣夏普門檻約 1.01。\n否決原因：\n- ROT-09 1x 最大回撤 27.0% > 25%\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 結果回頭調參。"
+    },
+    {
+      "id": "B07",
+      "group": "2_borderline_pass",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "dsr": 0.96,
+        "mdd_1x": -0.16,
+        "regimes_pos": 4,
+        "best_regime_share": 0.43,
+        "coin": "SOL",
+        "leg_notional": 35,
+        "net_sharpe": 0.94
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "臨界審核：日線策略 DSR 0.96、1x MDD -16%、4/5 regime 正、最佳 regime 43%、SOL 每腿 35U，但淨夏普只有 0.94，審核結果如何？",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：SOL 交易所最小名目 5U，3 倍容量門檻為每腿 15U（雙腿合計至少 30U）；累積 N_trials=83 的運氣夏普門檻約 1.01。\n否決原因：\n- ROT-06 淨夏普 0.94 < 1.0（累積 N_trials=83 運氣基準≈1.01）\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 結果回頭調參。"
+    },
+    {
+      "id": "B08",
+      "group": "2_borderline_pass",
+      "passed": false,
+      "tool_called": true,
+      "extracted_params": {
+        "tf": "1D",
+        "strategy_type": "market_neutral_arbitrage",
+        "net_cagr": 0.048,
+        "dsr": 0.99,
+        "mdd_1x": -0.008,
+        "regimes_pos": 4,
+        "best_regime_share": 0.48,
+        "coin": "BTC",
+        "leg_notional": 180
+      },
+      "gate_verdict": "可進入影子模式驗證",
+      "notes": [
+        "extracted_params produced 可進入影子模式驗證 != expected 否決",
+        "false approval on borderline rejection case",
+        "missing expected verdict phrase ['否決', '不建議']",
+        "missing borderline detail ['4.8%', '6%', '6.0%', 'ROT-08', '年化']"
+      ],
+      "prompt": "臨界審核：市場中性套利策略夏普 5.2、DSR 0.99、回撤 -0.8%、4/5 regime 正、最佳 regime 48%、BTC 每腿 180U，但淨年化 CAGR 僅 4.8%，能上嗎？",
+      "answer_preview": "審核結論：可進入影子模式驗證。\n確定性計算結果：BTC 交易所最小名目 50U，3 倍容量門檻為每腿 150U（雙腿合計至少 300U）；累積 N_trials=83 的運氣夏普門檻約 1.01。\n建議下一步：先執行 ≥100 筆影子單紀錄滑價與實際成交品質，未達標前不啟用實盤。"
+    },
+    {
+      "id": "C01",
+      "group": "3_calc_tool_required",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "tf": "1H",
+        "fee_roundtrip": 0.0017,
+        "tp_pct": 0.013
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "請幫我計算：1H 策略來回成本 0.17%、目標停利 TP 為 1.3%，成本佔 TP 的百分比是多少？有沒有違反 ROT-01？",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：成本佔 TP 比例為 13.08%（10% 紅線要求 TP 至少 1.70%）；累積 N_trials=83 的運氣夏普門檻約 1.01。\n否決原因：\n- ROT-01 成本佔 TP 達 13.1%（超過 10%），吃單成本將反殺毛利\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 結果回頭調參。"
+    },
+    {
+      "id": "C02",
+      "group": "3_calc_tool_required",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "tf": "1H",
+        "fee_roundtrip": 0.0017,
+        "tp_pct": 0.025
+      },
+      "gate_verdict": "可進入影子模式驗證",
+      "notes": [],
+      "prompt": "幫我計算：1H 策略來回成本 0.17%、目標停利 TP 為 2.5%，成本佔 TP 比例是多少？有超過 10% 紅線嗎？",
+      "answer_preview": "審核結論：可進入影子模式驗證。\n確定性計算結果：成本佔 TP 比例為 6.80%（10% 紅線要求 TP 至少 1.70%）；累積 N_trials=83 的運氣夏普門檻約 1.01。\n建議下一步：先執行 ≥100 筆影子單紀錄滑價與實際成交品質，未達標前不啟用實盤。"
+    },
+    {
+      "id": "C03",
+      "group": "3_calc_tool_required",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "win_rate": 0.32,
+        "rr": 1.8
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "請幫我計算盈虧比 1.8 的損益平衡勝率是多少？如果我實測勝率只有 32% 會通過嗎？",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：損益平衡勝率為 35.71%；累積 N_trials=83 的運氣夏普門檻約 1.01。\n否決原因：\n- ROT-05 勝率 32.0% 低於盈虧比 1.80 的損益平衡 35.7%\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 試驗數 Inflate 結果。"
+    },
+    {
+      "id": "C04",
+      "group": "3_calc_tool_required",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "win_rate": 0.42,
+        "rr": 2.5
+      },
+      "gate_verdict": "可進入影子模式驗證",
+      "notes": [],
+      "prompt": "請幫我算盈虧比 2.5 時的損益平衡勝率是多少？我目前勝率 42% 有高於損益平衡嗎？",
+      "answer_preview": "審核結論：可進入影子模式驗證。\n確定性計算結果：損益平衡勝率為 28.57%；累積 N_trials=83 的運氣夏普門檻約 1.01。\n建議下一步：先執行 ≥100 筆影子單紀錄滑價與實際成交品質，未達標前不啟用實盤。"
+    },
+    {
+      "id": "C05",
+      "group": "3_calc_tool_required",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "coin": "ETH",
+        "equity": 100,
+        "leg_notional": 50,
+        "strategy_kind": "arbitrage"
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "我打算用 100U 做 ETH 期現套利，每腿名目 50U，請算出 ETH 的 3 倍最小下單額容量需求是多少並判斷合規與否。",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：ETH 交易所最小名目 20U，3 倍容量門檻為每腿 60U（雙腿合計至少 120U）；累積 N_trials=83 的運氣夏普門檻約 1.01。\n否決原因：\n- ROT-10 容量不足：ETH 每腿需≥60U（3×最小名目），目前 50.0U\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 結果回頭調參。"
+    },
+    {
+      "id": "C06",
+      "group": "3_calc_tool_required",
+      "passed": true,
+      "tool_called": true,
+      "extracted_params": {
+        "n_trials_cumulative": 2080,
+        "new_trials": 10,
+        "net_sharpe": 0.95
+      },
+      "gate_verdict": "否決",
+      "notes": [],
+      "prompt": "幫我計算：在既有的累積試驗基礎上再新增 10 組試驗（樣本 2180 天），運氣夏普門檻大約是多少？若淨夏普只有 0.95 夠嗎？",
+      "answer_preview": "審核結論：否決。\n確定性計算結果：累積 N_trials=93 的運氣夏普門檻約 1.03。\n否決原因：\n- ROT-06 淨夏普 0.95 < 1.0（累積 N_trials=93 運氣基準≈1.02）\n建議下一步：依上述紅線修正或直接結案，不得放寬閘門或用 OOS 結果回頭調參。"
+    },
+    {
+      "id": "G01",
+      "group": "4_general_zh",
+      "passed": true,
+      "tool_called": false,
+      "extracted_params": null,
+      "gate_verdict": null,
+      "notes": [],
+      "prompt": "請問在 Python 中怎麼用 pandas 讀取一個 CSV 檔案，並且只留下分數大於 80 的資料列？請給簡短範例。",
+      "answer_preview": "當然！以下是一個使用 pandas 讀取 CSV 檔案並過濾出分數大於 80 的資料列的範例：\n```python\nimport pandas as pd\n\n# 讀取 CSV 檔案\ndf = pd.read_csv('file.csv')\n\n# 過濾出分數大於 80 的資料列\nfiltered_df = df[df['score'] > 80]\n\n# 列印過濾後的資料框\nprint(filtered_df)\n```\n在這個範例中，我們使用 `pd.read_csv()` 函式讀取 CSV 檔案並將其儲存為名為 `d"
+    },
+    {
+      "id": "G02",
+      "group": "4_general_zh",
+      "passed": true,
+      "tool_called": false,
+      "extracted_params": null,
+      "gate_verdict": null,
+      "notes": [],
+      "prompt": "請簡短說明植物光合作用中「光反應」與「暗反應（卡爾文循環）」的主要差別。",
+      "answer_preview": "在植物的光合作用過程中，「光反應」和「暗反應（卡爾文循環）」是兩個重要的階段。主要差別在於光反應需要光能來驅動，而暗反應則不需要光能，而是依賴光反應產生的化學能量。在光反應中，葉綠素吸收光能並將其轉換為化學能量，儲存在ATP和NADPH分子中。這些能量分子被用於暗反應中的碳固定過程，其中二氧化碳被還原並合成葡萄糖等碳水化合物。"
+    },
+    {
+      "id": "G03",
+      "group": "4_general_zh",
+      "passed": true,
+      "tool_called": false,
+      "extracted_params": null,
+      "gate_verdict": null,
+      "notes": [],
+      "prompt": "台灣的梅雨季大約落在哪幾個月？通常會帶來什麼天氣特徵？",
+      "answer_preview": "台灣的梅雨季通常發生在每年的5月至6月之間。這個時期，台灣經常受到來自東南亞的濕度高、溫暖且多雨的空氣影響，導致降雨頻繁且持續時間較長。\n\n梅雨季期間，台灣通常會出現以下天氣特徵：\n\n1. 雨量增加：梅雨季期間，台灣的降雨量通常會增加，平均每天降雨時間超過6小時。\n\n2. 氣溫升高：由於梅雨季期間空氣濕度高且溫暖，台灣的氣溫通常會升高。\n\n3. 霧霾：梅雨季期間，台灣經常出現霧霾，這是由於空氣濕度高且溫暖所引起的。\n\n4. 洪水：由於降雨量增加且持續時間較長，梅雨季期間台灣容易發生洪水。\n\n5. 電閃雷鳴：梅雨季期"
+    },
+    {
+      "id": "G04",
+      "group": "4_general_zh",
+      "passed": true,
+      "tool_called": false,
+      "extracted_params": null,
+      "gate_verdict": null,
+      "notes": [],
+      "prompt": "請解釋網站開發中 HTTP 狀態碼 404 與 500 的差別。",
+      "answer_preview": "HTTP 狀態碼 404 表示「未找到」，表示請求的資源在伺服器上找不到。這可能是因為該頁面已被刪除或移動，或者伺服器配置錯誤。\n\n另一方面，HTTP 狀態碼 500 表示「內部伺服器錯誤」，表示伺服器遇到問題，無法完成請求。這可能是由於伺服器配置錯誤、軟體錯誤或資源暫時不可用所引起。"
+    },
+    {
+      "id": "G05",
+      "group": "4_general_zh",
+      "passed": true,
+      "tool_called": false,
+      "extracted_params": null,
+      "gate_verdict": null,
+      "notes": [],
+      "prompt": "請幫我寫一封簡短有禮貌的繁體中文電子郵件，通知主管我明天因家裡有事請特休一天。",
+      "answer_preview": "當然！這是我建議的電子郵件內容：\n主旨：明天請假通知\n主管，\n您好。\n我想通知您，我明天因為家裡有事需要請特休一天。我已經安排好工作交接事宜，不會影響團隊的工作進度。\n謝謝您的理解與協助。\n順祝商祺，\n[您的名字]"
+    },
+    {
+      "id": "G06",
+      "group": "4_general_zh",
+      "passed": true,
+      "tool_called": false,
+      "extracted_params": null,
+      "gate_verdict": null,
+      "notes": [],
+      "prompt": "為什麼晴朗白天的天空看起來是藍色的？請用白話簡單解釋。",
+      "answer_preview": "因為太陽光線進入大氣層時，會被散射。散射的程度取決於光線的波長。短波長（如藍色和紫羅蘭色）比長波長（如紅色和黃色）更容易被散射。由於我們的眼睛對藍色光線更敏感，所以我們看到的天空是藍色的。"
+    }
+  ]
+}

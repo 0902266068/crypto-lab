@@ -918,15 +918,24 @@ def _run_qlora_worker(
         bnb_4bit_compute_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
     )
 
+    compute_dt = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    extra_load_kw: Dict[str, Any] = {"use_kernels": False}
     model = AutoModelForCausalLM.from_pretrained(
         base_model,
         quantization_config=bnb_config,
         device_map={"": 0},
+        dtype=compute_dt,
         trust_remote_code=True,
         low_cpu_mem_usage=True,
+        **extra_load_kw,
     )
     model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    for name, param in model.named_parameters():
+        param.requires_grad = False
+        if "norm" in name.lower() and param.dtype != torch.float32:
+            param.data = param.data.to(torch.float32)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.enable_input_require_grads()
 
     lora_cfg = LoraConfig(
         r=16,
@@ -1044,6 +1053,7 @@ def _run_qlora_worker(
         trust_remote_code=True,
         low_cpu_mem_usage=True,
         **dtype_kw,
+        **extra_load_kw,
     )
     merged = PeftModel.from_pretrained(base_cpu, str(adapter_dir), device_map={"": "cpu"})
     merged = merged.merge_and_unload()

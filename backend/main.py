@@ -3184,3 +3184,19 @@ def api_meta_rules_of_thumb(request: Request):
         "min_notional": dict(proposal_reviewer.MIN_NOTIONAL),
         "catalog_regression": proposal_reviewer.audit_catalog(),
     }
+
+
+@app.post("/api/meta/ai-review-proposal")
+async def api_meta_ai_review_proposal(request: Request):
+    """兩段式部署管線：自然語言提案 -> quant-reviewer-v2 抽取 JSON -> proposal_gate.review() -> 白話解釋。"""
+    _require_localhost_or_remote_ro(request)
+    from neg_results_dataset import deploy_reviewer_agent
+    try:
+        payload = await request.json()
+        prompt = str((payload or {}).get("prompt") or "").strip()
+        model = str((payload or {}).get("model") or deploy_reviewer_agent.DEFAULT_MODEL).strip()
+        if not prompt:
+            raise ValueError("Missing non-empty 'prompt'")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"無效請求: {exc}")
+    return deploy_reviewer_agent.run_agent(prompt, model=model, temperature=0.0)

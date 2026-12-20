@@ -14,11 +14,19 @@ import argparse
 import csv
 import json
 import math
+import statistics
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from scipy.stats import norm
+try:
+    from scipy.stats import norm as _scipy_norm
+    def _norm_ppf(p: float) -> float:
+        return float(_scipy_norm.ppf(p))
+except Exception:
+    _STD_NORM = statistics.NormalDist(0.0, 1.0)
+    def _norm_ppf(p: float) -> float:
+        return float(_STD_NORM.inv_cdf(p))
 
 DATASET_DIR = Path(__file__).resolve().parent
 ROOT_DIR = DATASET_DIR.parent
@@ -129,7 +137,7 @@ def luck_sharpe(n_trials: int, T_days: float, periods: int = 365) -> float:
     nt = max(2, int(n_trials))
     t_eff = max(1.0, float(T_days))
     emc = 0.5772156649
-    sr0 = (1.0 - emc) * norm.ppf(1.0 - 1.0 / nt) + emc * norm.ppf(1.0 - 1.0 / (nt * math.e))
+    sr0 = (1.0 - emc) * _norm_ppf(1.0 - 1.0 / nt) + emc * _norm_ppf(1.0 - 1.0 / (nt * math.e))
     return float(sr0 * math.sqrt(periods / t_eff))
 
 
@@ -151,7 +159,7 @@ def review(p: Dict[str, Any]) -> Dict[str, Any]:
     g = lambda k: p.get(k)
 
     stype = str(g("strategy_type") or "directional").strip().lower()
-    is_neutral = stype in ("market_neutral", "funding_arb", "market_neutral_funding_arb", "carry")
+    is_neutral = any(k in stype for k in ("neutral", "funding_arb", "arb", "carry"))
     tf_norm = str(g("tf")).strip().upper() if g("tf") is not None else None
 
     # ROT-01: 1H (或更低週期) 事前吃單成本佔 TP > 10%
@@ -206,8 +214,9 @@ def review(p: Dict[str, Any]) -> Dict[str, Any]:
         fails.append(f"ROT-07 日期分群 Bootstrap 淨期望 95% 下界 {float(g('boot_ci95_lo')):.4%} <= 0")
 
     # ROT-08: 市場中性/套利類年化下限（需顯著高於 4% 美元無風險利率）
-    if is_neutral and g("cagr") is not None and float(g("cagr")) < 0.06:
-        fails.append(f"ROT-08 市場中性淨年化 {float(g('cagr')):.2%} < 6.0%（接近 4% 無風險利率，缺乏超額補償）")
+    cagr_val = g("cagr") if g("cagr") is not None else (g("net_cagr") if g("net_cagr") is not None else g("annual_return"))
+    if is_neutral and cagr_val is not None and float(cagr_val) < 0.06:
+        fails.append(f"ROT-08 市場中性淨年化 {float(cagr_val):.2%} < 6.0%（接近 4% 無風險利率，缺乏超額補償）")
 
     # ROT-09: 1x 最大回撤上限（方向型 25%、市場中性 5%）
     mdd_cap = 0.05 if is_neutral else 0.25
@@ -244,11 +253,33 @@ def review(p: Dict[str, Any]) -> Dict[str, Any]:
     if int(g("new_trials") or 0) > 8:
         warns.append(f"單輪試驗數 {int(g('new_trials'))} > 8，多重檢定門檻快速升高，建議縮減並預先註冊")
 
+    # 確定性精算欄位（供模型白話解釋，杜絕模型心算誤差）
+    computed: Dict[str, Any] = {
+        "n_trials_cumulative": nt,
+        "luck_sharpe_ann": round(sr0_ann, 4),
+    }
+    if g("fee_roundtrip") is not None and g("tp_pct") is not None and float(g("tp_pct")) > 0:
+        c2tp = float(g("fee_roundtrip")) / float(g("tp_pct"))
+        computed["cost_to_tp_ratio"] = round(c2tp, 6)
+        computed["cost_to_tp_pct"] = round(c2tp * 100.0, 2)
+        computed["min_tp_pct_for_10pct_rule"] = round(float(g("fee_roundtrip")) / 0.10 * 100.0, 2)
+    if rr is not None and float(rr) > 0:
+        be_wr = 1.0 / (1.0 + float(rr))
+        computed["breakeven_win_rate"] = round(be_wr, 6)
+        computed["breakeven_win_rate_pct"] = round(be_wr * 100.0, 2)
+    if coin_key:
+        m_not = MIN_NOTIONAL.get(coin_key, 5.0)
+        computed["coin"] = coin_key
+        computed["exchange_min_notional_usdt"] = m_not
+        computed["required_min_leg_notional_usdt"] = round(m_not * 3.0, 2)
+        computed["required_min_capital_2legs_usdt"] = round(m_not * 6.0, 2)
+
     verdict = "否決" if fails else ("可進入影子模式驗證" if not warns else "有條件通過")
     return dict(
         verdict=verdict,
         fails=fails,
         warns=warns,
+        computed=computed,
         meta=dict(
             strategy_type="market_neutral" if is_neutral else "directional",
             n_trials_cumulative=nt,
